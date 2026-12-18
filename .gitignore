@@ -1,0 +1,10 @@
+.build/
+.cache/
+.swiftpm/
+dist/
+.DS_Store
+__pycache__/
+branding/review/
+*.iconset/
+.env
+.env.local
