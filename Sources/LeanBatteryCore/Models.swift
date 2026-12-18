@@ -6,6 +6,22 @@ public enum PowerSource: String, Sendable, Equatable, Codable {
     case unknown
 }
 
+public enum MenuBarDisplayMode: String, Sendable, Equatable, Codable, CaseIterable {
+    case iconOnly
+    case watts
+    case percent
+    case both
+
+    public var label: String {
+        switch self {
+        case .iconOnly: return "Icon only"
+        case .watts: return "Watts (e.g. 12W)"
+        case .percent: return "Percent (e.g. 80%)"
+        case .both: return "Percent & Watts (80% · 12W)"
+        }
+    }
+}
+
 public struct BatterySnapshot: Sendable, Equatable {
     public let timestamp: Date
     public let source: PowerSource
@@ -134,9 +150,20 @@ public struct HeavyProcessAlert: Sendable, Equatable {
     }
 }
 
-public enum StaleReason: String, Sendable, Equatable {
-    case orphanedCodexCrashpad = "Orphaned Codex crashpad"
-    case idleDuplicateCodexMCP = "Idle duplicate Codex MCP"
+public enum StaleReason: Hashable, Sendable, Equatable {
+    case orphanedCrashpad(tool: String)
+    case idleDuplicateMCP(tool: String)
+    case forgottenDevServer(kind: String)
+    case customRule(name: String)
+
+    public var label: String {
+        switch self {
+        case .orphanedCrashpad(let tool): return "Orphaned \(tool) crashpad"
+        case .idleDuplicateMCP(let tool): return "Idle duplicate \(tool) MCP"
+        case .forgottenDevServer(let kind): return "Idle \(kind) dev server"
+        case .customRule(let name): return name
+        }
+    }
 }
 
 public struct StaleProcess: Sendable, Equatable {
@@ -175,6 +202,18 @@ public struct WatchlistMatch: Sendable, Equatable {
     public var totalMemoryMB: Double { Double(totalResidentBytes) / (1024.0 * 1024.0) }
 }
 
+public struct DuplicateRuntimeWarning: Sendable, Equatable {
+    public let runtimes: [WatchlistMatch]
+
+    public init(runtimes: [WatchlistMatch]) {
+        self.runtimes = runtimes
+    }
+
+    public var summary: String {
+        runtimes.map(\.appName).joined(separator: " + ")
+    }
+}
+
 public struct AnalysisReport: Sendable, Equatable {
     public let timestamp: Date
     public let battery: BatterySnapshot
@@ -182,6 +221,12 @@ public struct AnalysisReport: Sendable, Equatable {
     public let staleProcesses: [StaleProcess]
     public let watchlistMatches: [WatchlistMatch]
     public let topProcesses: [ProcessSample]
+    public let sleepAssertions: [SleepAssertion]
+    public let duplicateRuntimes: DuplicateRuntimeWarning?
+    public let brightness: BrightnessInfo?
+    public let isHighBrightness: Bool
+    public let thermalLevel: ThermalLevel
+    public let isThermalElevated: Bool
 
     public init(
         timestamp: Date,
@@ -189,7 +234,13 @@ public struct AnalysisReport: Sendable, Equatable {
         heavyAlerts: [HeavyProcessAlert],
         staleProcesses: [StaleProcess],
         watchlistMatches: [WatchlistMatch],
-        topProcesses: [ProcessSample]
+        topProcesses: [ProcessSample],
+        sleepAssertions: [SleepAssertion] = [],
+        duplicateRuntimes: DuplicateRuntimeWarning? = nil,
+        brightness: BrightnessInfo? = nil,
+        isHighBrightness: Bool = false,
+        thermalLevel: ThermalLevel = .nominal,
+        isThermalElevated: Bool = false
     ) {
         self.timestamp = timestamp
         self.battery = battery
@@ -197,17 +248,32 @@ public struct AnalysisReport: Sendable, Equatable {
         self.staleProcesses = staleProcesses
         self.watchlistMatches = watchlistMatches
         self.topProcesses = topProcesses
+        self.sleepAssertions = sleepAssertions
+        self.duplicateRuntimes = duplicateRuntimes
+        self.brightness = brightness
+        self.isHighBrightness = isHighBrightness
+        self.thermalLevel = thermalLevel
+        self.isThermalElevated = isThermalElevated
     }
 
     public var staleGroups: [(reason: StaleReason, items: [StaleProcess])] {
         let grouped = Dictionary(grouping: staleProcesses, by: \.reason)
         return grouped
             .map { (reason: $0.key, items: $0.value.sorted { $0.ageSeconds > $1.ageSeconds }) }
-            .sorted { $0.reason.rawValue < $1.reason.rawValue }
+            .sorted { $0.reason.label < $1.reason.label }
     }
 
     public var totalAlertCount: Int {
-        heavyAlerts.count + watchlistMatches.count + (staleProcesses.isEmpty ? 0 : 1)
+        heavyAlerts.count
+            + watchlistMatches.count
+            + (staleProcesses.isEmpty ? 0 : 1)
+            + (duplicateRuntimes == nil ? 0 : 1)
+            + sleepAssertions.count
+            + (isThermalElevated ? 1 : 0)
+    }
+
+    public var canQuickSaveBattery: Bool {
+        !watchlistMatches.isEmpty || !staleProcesses.isEmpty
     }
 
     public var totalStaleMemoryMB: Double {
@@ -219,11 +285,19 @@ public struct AppSettings: Sendable, Equatable, Codable {
     public var pollIntervalSeconds: Int
     public var cpuThresholdPercent: Double
     public var sustainedSampleCount: Int
-    public var enableCodexStaleRules: Bool
+    public var enableAIToolStaleRules: Bool
+    public var enableDevServerStaleRules: Bool
     public var staleMCPMinAgeSeconds: TimeInterval
+    public var staleDevServerMinAgeSeconds: TimeInterval
     public var keepNewestMCPCount: Int
-    public var showWattsInMenuBar: Bool
+    public var menuBarDisplayMode: MenuBarDisplayMode
     public var notifyOnBatterySwitch: Bool
+    public var warnDuplicateRuntimes: Bool
+    public var warnSleepBlockers: Bool
+    public var warnHighBrightness: Bool
+    public var highBrightnessNitsThreshold: Int
+    public var highBrightnessPercentThreshold: Int
+    public var warnThermalPressure: Bool
     public var watchlistApps: [String]
     public var ignoredNames: [String]
 
@@ -246,11 +320,19 @@ public struct AppSettings: Sendable, Equatable, Codable {
         pollIntervalSeconds: 30,
         cpuThresholdPercent: 15.0,
         sustainedSampleCount: 3,
-        enableCodexStaleRules: true,
+        enableAIToolStaleRules: true,
+        enableDevServerStaleRules: true,
         staleMCPMinAgeSeconds: 2 * 3600,
+        staleDevServerMinAgeSeconds: 2 * 3600,
         keepNewestMCPCount: 2,
-        showWattsInMenuBar: true,
+        menuBarDisplayMode: .watts,
         notifyOnBatterySwitch: true,
+        warnDuplicateRuntimes: true,
+        warnSleepBlockers: true,
+        warnHighBrightness: true,
+        highBrightnessNitsThreshold: 350,
+        highBrightnessPercentThreshold: 75,
+        warnThermalPressure: true,
         watchlistApps: defaultWatchlist,
         ignoredNames: defaultIgnored
     )
@@ -259,24 +341,108 @@ public struct AppSettings: Sendable, Equatable, Codable {
         pollIntervalSeconds: Int,
         cpuThresholdPercent: Double,
         sustainedSampleCount: Int,
-        enableCodexStaleRules: Bool,
+        enableAIToolStaleRules: Bool,
+        enableDevServerStaleRules: Bool,
         staleMCPMinAgeSeconds: TimeInterval,
+        staleDevServerMinAgeSeconds: TimeInterval,
         keepNewestMCPCount: Int,
-        showWattsInMenuBar: Bool,
+        menuBarDisplayMode: MenuBarDisplayMode,
         notifyOnBatterySwitch: Bool,
+        warnDuplicateRuntimes: Bool,
+        warnSleepBlockers: Bool,
+        warnHighBrightness: Bool,
+        highBrightnessNitsThreshold: Int,
+        highBrightnessPercentThreshold: Int,
+        warnThermalPressure: Bool,
         watchlistApps: [String],
         ignoredNames: [String]
     ) {
         self.pollIntervalSeconds = pollIntervalSeconds
         self.cpuThresholdPercent = cpuThresholdPercent
         self.sustainedSampleCount = sustainedSampleCount
-        self.enableCodexStaleRules = enableCodexStaleRules
+        self.enableAIToolStaleRules = enableAIToolStaleRules
+        self.enableDevServerStaleRules = enableDevServerStaleRules
         self.staleMCPMinAgeSeconds = staleMCPMinAgeSeconds
+        self.staleDevServerMinAgeSeconds = staleDevServerMinAgeSeconds
         self.keepNewestMCPCount = keepNewestMCPCount
-        self.showWattsInMenuBar = showWattsInMenuBar
+        self.menuBarDisplayMode = menuBarDisplayMode
         self.notifyOnBatterySwitch = notifyOnBatterySwitch
+        self.warnDuplicateRuntimes = warnDuplicateRuntimes
+        self.warnSleepBlockers = warnSleepBlockers
+        self.warnHighBrightness = warnHighBrightness
+        self.highBrightnessNitsThreshold = highBrightnessNitsThreshold
+        self.highBrightnessPercentThreshold = highBrightnessPercentThreshold
+        self.warnThermalPressure = warnThermalPressure
         self.watchlistApps = watchlistApps
         self.ignoredNames = ignoredNames
+    }
+
+    // Backward-compatible decoder for v0.1.0 settings.
+    private enum CodingKeys: String, CodingKey {
+        case pollIntervalSeconds, cpuThresholdPercent, sustainedSampleCount
+        case enableAIToolStaleRules, enableCodexStaleRules, enableDevServerStaleRules
+        case staleMCPMinAgeSeconds, staleDevServerMinAgeSeconds, keepNewestMCPCount
+        case menuBarDisplayMode, showWattsInMenuBar
+        case notifyOnBatterySwitch, warnDuplicateRuntimes, warnSleepBlockers
+        case warnHighBrightness, highBrightnessNitsThreshold, highBrightnessPercentThreshold
+        case warnThermalPressure, watchlistApps, ignoredNames
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings.default
+        pollIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .pollIntervalSeconds) ?? d.pollIntervalSeconds
+        cpuThresholdPercent = try c.decodeIfPresent(Double.self, forKey: .cpuThresholdPercent) ?? d.cpuThresholdPercent
+        sustainedSampleCount = try c.decodeIfPresent(Int.self, forKey: .sustainedSampleCount) ?? d.sustainedSampleCount
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enableAIToolStaleRules) {
+            enableAIToolStaleRules = v
+        } else if let legacy = try c.decodeIfPresent(Bool.self, forKey: .enableCodexStaleRules) {
+            enableAIToolStaleRules = legacy
+        } else {
+            enableAIToolStaleRules = d.enableAIToolStaleRules
+        }
+        enableDevServerStaleRules = try c.decodeIfPresent(Bool.self, forKey: .enableDevServerStaleRules) ?? d.enableDevServerStaleRules
+        staleMCPMinAgeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .staleMCPMinAgeSeconds) ?? d.staleMCPMinAgeSeconds
+        staleDevServerMinAgeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .staleDevServerMinAgeSeconds) ?? d.staleDevServerMinAgeSeconds
+        keepNewestMCPCount = try c.decodeIfPresent(Int.self, forKey: .keepNewestMCPCount) ?? d.keepNewestMCPCount
+        if let mode = try c.decodeIfPresent(MenuBarDisplayMode.self, forKey: .menuBarDisplayMode) {
+            menuBarDisplayMode = mode
+        } else if let legacyShow = try c.decodeIfPresent(Bool.self, forKey: .showWattsInMenuBar) {
+            menuBarDisplayMode = legacyShow ? .watts : .iconOnly
+        } else {
+            menuBarDisplayMode = d.menuBarDisplayMode
+        }
+        notifyOnBatterySwitch = try c.decodeIfPresent(Bool.self, forKey: .notifyOnBatterySwitch) ?? d.notifyOnBatterySwitch
+        warnDuplicateRuntimes = try c.decodeIfPresent(Bool.self, forKey: .warnDuplicateRuntimes) ?? d.warnDuplicateRuntimes
+        warnSleepBlockers = try c.decodeIfPresent(Bool.self, forKey: .warnSleepBlockers) ?? d.warnSleepBlockers
+        warnHighBrightness = try c.decodeIfPresent(Bool.self, forKey: .warnHighBrightness) ?? d.warnHighBrightness
+        highBrightnessNitsThreshold = try c.decodeIfPresent(Int.self, forKey: .highBrightnessNitsThreshold) ?? d.highBrightnessNitsThreshold
+        highBrightnessPercentThreshold = try c.decodeIfPresent(Int.self, forKey: .highBrightnessPercentThreshold) ?? d.highBrightnessPercentThreshold
+        warnThermalPressure = try c.decodeIfPresent(Bool.self, forKey: .warnThermalPressure) ?? d.warnThermalPressure
+        watchlistApps = try c.decodeIfPresent([String].self, forKey: .watchlistApps) ?? d.watchlistApps
+        ignoredNames = try c.decodeIfPresent([String].self, forKey: .ignoredNames) ?? d.ignoredNames
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pollIntervalSeconds, forKey: .pollIntervalSeconds)
+        try c.encode(cpuThresholdPercent, forKey: .cpuThresholdPercent)
+        try c.encode(sustainedSampleCount, forKey: .sustainedSampleCount)
+        try c.encode(enableAIToolStaleRules, forKey: .enableAIToolStaleRules)
+        try c.encode(enableDevServerStaleRules, forKey: .enableDevServerStaleRules)
+        try c.encode(staleMCPMinAgeSeconds, forKey: .staleMCPMinAgeSeconds)
+        try c.encode(staleDevServerMinAgeSeconds, forKey: .staleDevServerMinAgeSeconds)
+        try c.encode(keepNewestMCPCount, forKey: .keepNewestMCPCount)
+        try c.encode(menuBarDisplayMode, forKey: .menuBarDisplayMode)
+        try c.encode(notifyOnBatterySwitch, forKey: .notifyOnBatterySwitch)
+        try c.encode(warnDuplicateRuntimes, forKey: .warnDuplicateRuntimes)
+        try c.encode(warnSleepBlockers, forKey: .warnSleepBlockers)
+        try c.encode(warnHighBrightness, forKey: .warnHighBrightness)
+        try c.encode(highBrightnessNitsThreshold, forKey: .highBrightnessNitsThreshold)
+        try c.encode(highBrightnessPercentThreshold, forKey: .highBrightnessPercentThreshold)
+        try c.encode(warnThermalPressure, forKey: .warnThermalPressure)
+        try c.encode(watchlistApps, forKey: .watchlistApps)
+        try c.encode(ignoredNames, forKey: .ignoredNames)
     }
 }
 

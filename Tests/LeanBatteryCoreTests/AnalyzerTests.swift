@@ -53,15 +53,10 @@ final class AnalyzerTests: XCTestCase {
         let hot = [makeSample(pid: 100, name: "swiftc", cpu: 80)]
         let cool = [makeSample(pid: 100, name: "swiftc", cpu: 2)]
 
-        // 2 hot samples -> not flagged yet
         XCTAssertTrue(analyzer.analyze(samples: hot, battery: makeBattery(), settings: settings, now: now).heavyAlerts.isEmpty)
         XCTAssertTrue(analyzer.analyze(samples: hot, battery: makeBattery(), settings: settings, now: now).heavyAlerts.isEmpty)
-
-        // Drops back down -> resets streak
         XCTAssertTrue(analyzer.analyze(samples: cool, battery: makeBattery(), settings: settings, now: now).heavyAlerts.isEmpty)
         XCTAssertTrue(analyzer.analyze(samples: hot, battery: makeBattery(), settings: settings, now: now).heavyAlerts.isEmpty)
-
-        // 3 consecutive hot samples -> flagged
         _ = analyzer.analyze(samples: hot, battery: makeBattery(), settings: settings, now: now)
         let third = analyzer.analyze(samples: hot, battery: makeBattery(), settings: settings, now: now)
         XCTAssertEqual(third.heavyAlerts.count, 1)
@@ -94,13 +89,12 @@ final class AnalyzerTests: XCTestCase {
         XCTAssertTrue(snoozedReport.heavyAlerts.isEmpty)
         XCTAssertTrue(snoozedReport.watchlistMatches.isEmpty)
 
-        // After snooze expires
         let later = now.addingTimeInterval(3601)
         let expiredReport = analyzer.analyze(samples: s, battery: makeBattery(), settings: settings, now: later)
         XCTAssertEqual(expiredReport.heavyAlerts.count, 1)
     }
 
-    func testDetectsStaleCodexCrashpadAndDuplicateMCPWithoutTouchingActive() {
+    func testDetectsStaleAIToolCrashpadAndDuplicateMCPAcrossTools() {
         var analyzer = ProcessAnalyzer()
         var settings = AppSettings.default
         settings.staleMCPMinAgeSeconds = 7200
@@ -110,31 +104,119 @@ final class AnalyzerTests: XCTestCase {
             // Active ChatGPT app started 3 days ago
             makeSample(pid: 10, ppid: 1, ageSeconds: 3 * 86400, name: "ChatGPT", appName: "ChatGPT",
                        path: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
-            // Paired crashpad handler (same age) -> MUST KEEP
+            // Paired crashpad handler -> KEEP
             makeSample(pid: 11, ppid: 1, ageSeconds: 3 * 86400, name: "browser_crashpad_handler",
                        path: "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler"),
-            // Orphaned crashpad handler (8 days old) -> MUST FLAG
+            // Orphaned Codex crashpad (8 days old) -> FLAG
             makeSample(pid: 12, ppid: 1, ageSeconds: 8 * 86400, name: "browser_crashpad_handler",
                        path: "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler"),
-            // 2 recent idle MCP servers -> MUST KEEP
+            // Orphaned Cursor crashpad (app not running, 1h old) -> FLAG
+            makeSample(pid: 13, ppid: 1, ageSeconds: 3600, name: "chrome_crashpad_handler",
+                       path: "/Applications/Cursor.app/Contents/Frameworks/chrome_crashpad_handler"),
+            // 2 recent idle Codex MCP servers -> KEEP
             makeSample(pid: 20, ppid: 10, ageSeconds: 600, name: "node",
                        cmd: "node /Users/matti/.codex/plugins/cache/openai/codex-security/0.1/mcp/server.mjs --stdio", cpu: 0.0),
             makeSample(pid: 21, ppid: 10, ageSeconds: 1800, name: "node",
                        cmd: "node /Users/matti/.codex/plugins/cache/openai/codex-security/0.1/mcp/server.mjs --stdio", cpu: 0.0),
-            // 1 old idle duplicate MCP server -> MUST FLAG
+            // 1 old idle duplicate Codex MCP server -> FLAG
             makeSample(pid: 22, ppid: 10, ageSeconds: 20 * 3600, name: "node",
                        cmd: "node /Users/matti/.codex/plugins/cache/openai/codex-security/0.1/mcp/server.mjs --stdio", cpu: 0.0),
-            // 1 old BUSY MCP server -> MUST KEEP
+            // 1 old BUSY Codex MCP server -> KEEP
             makeSample(pid: 23, ppid: 10, ageSeconds: 20 * 3600, name: "node",
                        cmd: "node /Users/matti/.codex/plugins/cache/openai/codex-security/0.1/mcp/server.mjs --stdio", cpu: 2.5),
-            // Active SSH proxy -> MUST KEEP
+            // 1 old idle Claude MCP server (only 1 instance, keepNewest=2) -> KEEP
+            makeSample(pid: 24, ppid: 1, ageSeconds: 20 * 3600, name: "node",
+                       cmd: "node /Users/matti/.claude/plugins/mcp-server-fs.js", cpu: 0.0),
+            // Active SSH proxy -> KEEP
             makeSample(pid: 30, ppid: 10, ageSeconds: 3600, name: "ssh",
                        cmd: "ssh host exec codex app-server proxy", cpu: 0.0),
         ]
 
         let report = analyzer.analyze(samples: samples, battery: makeBattery(), settings: settings, now: now)
         let stalePIDs = Set(report.staleProcesses.map(\.sample.pid))
-        XCTAssertEqual(stalePIDs, [12, 22])
+        XCTAssertEqual(stalePIDs, [12, 13, 22])
+    }
+
+    func testDetectsForgottenDevServers() {
+        var analyzer = ProcessAnalyzer()
+        var settings = AppSettings.default
+        settings.staleDevServerMinAgeSeconds = 7200
+
+        let samples: [ProcessSample] = [
+            // Idle Vite running 4 hours -> FLAG
+            makeSample(pid: 40, ageSeconds: 4 * 3600, name: "node",
+                       cmd: "node /Users/matti/app/node_modules/.bin/vite --port 5173", cpu: 0.1),
+            // Active Next.js running 4 hours -> KEEP
+            makeSample(pid: 41, ageSeconds: 4 * 3600, name: "node",
+                       cmd: "node /Users/matti/app/node_modules/.bin/next dev", cpu: 4.0),
+            // Idle Vite running only 10 min -> KEEP
+            makeSample(pid: 42, ageSeconds: 600, name: "node",
+                       cmd: "node /Users/matti/app/node_modules/.bin/vite", cpu: 0.0),
+        ]
+
+        let report = analyzer.analyze(samples: samples, battery: makeBattery(), settings: settings, now: now)
+        XCTAssertEqual(report.staleProcesses.map(\.sample.pid), [40])
+        XCTAssertEqual(report.staleProcesses.first?.reason, .forgottenDevServer(kind: "Vite"))
+    }
+
+    func testDetectsDuplicateContainerRuntimes() {
+        var analyzer = ProcessAnalyzer()
+        let settings = AppSettings.default
+
+        let single = [makeSample(pid: 50, name: "OrbStack Helper", appName: "OrbStack", cpu: 2.0)]
+        XCTAssertNil(analyzer.analyze(samples: single, battery: makeBattery(), settings: settings, now: now).duplicateRuntimes)
+
+        let both = single + [makeSample(pid: 51, name: "com.docker.backend", appName: "Docker Desktop", cpu: 3.0)]
+        let report = analyzer.analyze(samples: both, battery: makeBattery(), settings: settings, now: now)
+        XCTAssertEqual(report.duplicateRuntimes?.runtimes.count, 2)
+    }
+
+    func testSleepBlockersBrightnessAndThermal() {
+        var analyzer = ProcessAnalyzer()
+        let settings = AppSettings.default
+
+        let assertions = [
+            SleepAssertion(pid: 60, processName: "caffeinate", assertionType: "PreventUserIdleSystemSleep", reason: "caffeinate command-line tool"),
+        ]
+        let bright = BrightnessInfo(percent: 55, nits: 390)
+
+        let report = analyzer.analyze(
+            samples: [],
+            battery: makeBattery(),
+            settings: settings,
+            sleepAssertions: assertions,
+            brightness: bright,
+            thermalLevel: .serious,
+            now: now
+        )
+        XCTAssertEqual(report.sleepAssertions.count, 1)
+        XCTAssertTrue(report.isHighBrightness)
+        XCTAssertTrue(report.isThermalElevated)
+        XCTAssertEqual(report.totalAlertCount, 2) // 1 sleep assertion + 1 thermal
+    }
+
+    func testCustomStaleRulesAndBackwardCompatibleSettings() throws {
+        var analyzer = ProcessAnalyzer()
+        let rules = [
+            CustomStaleRule(name: "Idle storybook", commandContains: "storybook dev", minAgeMinutes: 60, maxCPUPercent: 0.5, keepNewest: 1),
+            CustomStaleRule(name: "Empty rule should be ignored"),
+        ]
+        let samples = [
+            makeSample(pid: 70, ageSeconds: 1800, name: "node", cmd: "node storybook dev", cpu: 0.0), // newest -> keep
+            makeSample(pid: 71, ageSeconds: 7200, name: "node", cmd: "node storybook dev", cpu: 0.0), // older -> flag
+        ]
+        let report = analyzer.analyze(samples: samples, battery: makeBattery(), settings: .default, customRules: rules, now: now)
+        XCTAssertEqual(report.staleProcesses.map(\.sample.pid), [71])
+        XCTAssertEqual(report.staleProcesses.first?.reason, .customRule(name: "Idle storybook"))
+
+        // Decode legacy v0.1.0 JSON keys
+        let legacyJSON = """
+        {"pollIntervalSeconds":60,"cpuThresholdPercent":20,"sustainedSampleCount":2,"enableCodexStaleRules":false,"staleMCPMinAgeSeconds":3600,"keepNewestMCPCount":1,"showWattsInMenuBar":false,"notifyOnBatterySwitch":false,"watchlistApps":["Docker Desktop"],"ignoredNames":["Finder"]}
+        """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.enableAIToolStaleRules, false)
+        XCTAssertEqual(decoded.menuBarDisplayMode, .iconOnly)
+        XCTAssertEqual(decoded.warnDuplicateRuntimes, true)
     }
 
     func testWatchlistGroupsHelpersByApp() {

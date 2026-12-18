@@ -61,8 +61,23 @@ enum ProcessActions {
         }
     }
 
+    static func openDisplaysSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     static func openActivityMonitor() {
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
         NSWorkspace.shared.open(url)
+    }
+
+    static func openCustomRulesFile() {
+        do {
+            let url = try CustomRulesLoader.ensureTemplateExists()
+            NSWorkspace.shared.open(url)
+        } catch {
+            NSLog("LeanBattery could not create custom rules template: %@", error.localizedDescription)
+        }
     }
 }

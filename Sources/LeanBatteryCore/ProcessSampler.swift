@@ -123,11 +123,19 @@ public final class ProcessSampler: @unchecked Sendable {
         return Int64(bsd.pbi_start_tvsec)
     }
 
+    private static let argInspectNames: Set<String> = [
+        "node", "bun", "deno", "npm", "pnpm", "yarn", "tsx", "esbuild", "python3", "python",
+    ]
+
     private static func shouldReadCommandLine(name: String, path: String) -> Bool {
-        if name == "node" || path.contains("cua_node") || path.contains("codex") || path.contains("Codex") {
-            return true
-        }
-        return false
+        if argInspectNames.contains(name) { return true }
+        let lower = path.lowercased()
+        return lower.contains("cua_node")
+            || lower.contains("codex")
+            || lower.contains("claude")
+            || lower.contains("cursor")
+            || lower.contains("antigravity")
+            || lower.contains("mcp")
     }
 
     private func listAllPIDs() -> [pid_t] {
@@ -199,11 +207,19 @@ public final class ProcessSampler: @unchecked Sendable {
                 let sub = path[firstRange.lowerBound...]
                 if let appEnd = sub.range(of: ".app/") {
                     let top = (String(sub[..<appEnd.lowerBound]) as NSString).lastPathComponent
-                    return top == "Docker" ? "Docker Desktop" : top
+                    return normalizeAppName(top)
                 }
             }
-            return trimmed == "Docker" ? "Docker Desktop" : trimmed
+            return normalizeAppName(trimmed)
         }
         return nil
+    }
+
+    private func normalizeAppName(_ raw: String) -> String {
+        switch raw {
+        case "Docker": return "Docker Desktop"
+        case "Visual Studio Code": return "VS Code"
+        default: return raw
+        }
     }
 }

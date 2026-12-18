@@ -1,6 +1,7 @@
 import AppKit
 import LeanBatteryCore
 import ServiceManagement
+import UserNotifications
 
 /// Pure AppKit menu bar UI (`NSStatusItem` + `NSMenu`).
 /// Zero SwiftUI, zero animations, zero work when the menu is closed.
@@ -14,6 +15,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let updates: Updates
     private var settings: AppSettings
     private var report: AnalysisReport?
+    private var lastSavedNote: (text: String, expiresAt: Date)?
 
     init(settingsStore: SettingsStore, monitor: PowerMonitor, updates: Updates, settings: AppSettings) {
         self.settingsStore = settingsStore
@@ -50,6 +52,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let alerts = report?.totalAlertCount ?? 0
         if battery.source == .ac {
             symbolName = battery.isCharging ? "battery.100percent.bolt" : "powerplug"
+        } else if report?.isThermalElevated == true {
+            symbolName = "thermometer.high"
         } else if alerts > 0 {
             symbolName = "bolt.trianglebadge.exclamationmark"
         } else if battery.chargePercent <= 20 {
@@ -69,8 +73,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         if battery.source == .battery {
             var parts: [String] = []
-            if settings.showWattsInMenuBar, let w = battery.displayWatts {
-                parts.append(String(format: "%.0fW", w))
+            switch settings.menuBarDisplayMode {
+            case .iconOnly:
+                break
+            case .watts:
+                if let w = battery.displayWatts {
+                    parts.append(String(format: "%.0fW", w))
+                }
+            case .percent:
+                parts.append("\(battery.chargePercent)%")
+            case .both:
+                if let w = battery.displayWatts {
+                    parts.append("\(battery.chargePercent)% · \(String(format: "%.0fW", w))")
+                } else {
+                    parts.append("\(battery.chargePercent)%")
+                }
             }
             if alerts > 0 {
                 parts.append("•\(alerts)")
@@ -88,8 +105,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: - NSMenuDelegate (built lazily on click)
 
     func menuWillOpen(_ menu: NSMenu) {
-        // Refresh battery snapshot immediately (<1 ms) so charge & wattage are crisp.
         let freshBattery = BatteryReader.read()
+        let freshThermal = SystemSignals.currentThermalLevel()
+        let freshBrightness = settings.warnHighBrightness ? SystemSignals.readBrightness() : nil
+        let isHighBrightness: Bool
+        if settings.warnHighBrightness, let b = freshBrightness {
+            isHighBrightness = b.percent >= settings.highBrightnessPercentThreshold
+                || (b.nits ?? 0) >= settings.highBrightnessNitsThreshold
+        } else {
+            isHighBrightness = false
+        }
+        let isThermalElevated = settings.warnThermalPressure && freshThermal.isElevated
+
         let activeReport: AnalysisReport
         if let existing = report {
             activeReport = AnalysisReport(
@@ -98,7 +125,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 heavyAlerts: existing.heavyAlerts,
                 staleProcesses: existing.staleProcesses,
                 watchlistMatches: existing.watchlistMatches,
-                topProcesses: existing.topProcesses
+                topProcesses: existing.topProcesses,
+                sleepAssertions: existing.sleepAssertions,
+                duplicateRuntimes: existing.duplicateRuntimes,
+                brightness: freshBrightness ?? existing.brightness,
+                isHighBrightness: isHighBrightness,
+                thermalLevel: freshThermal,
+                isThermalElevated: isThermalElevated
             )
         } else {
             activeReport = AnalysisReport(
@@ -107,7 +140,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 heavyAlerts: [],
                 staleProcesses: [],
                 watchlistMatches: [],
-                topProcesses: []
+                topProcesses: [],
+                brightness: freshBrightness,
+                isHighBrightness: isHighBrightness,
+                thermalLevel: freshThermal,
+                isThermalElevated: isThermalElevated
             )
         }
         rebuildMenu(with: activeReport)
@@ -135,15 +172,105 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             addInfo("Cycles: \(cycles)")
         }
 
+        if let note = lastSavedNote, note.expiresAt > Date() {
+            addInfo(note.text)
+        } else {
+            lastSavedNote = nil
+        }
+
+        // Quick-action nudges (Low Power Mode, high brightness, thermal pressure)
         if b.source == .battery && !b.isLowPowerMode {
             let item = makeActionItem("Enable Low Power Mode…", action: #selector(openBatterySettings))
             item.image = NSImage(systemSymbolName: "leaf", accessibilityDescription: nil)
             menu.addItem(item)
         }
 
+        if b.source == .battery && report.isHighBrightness, let bright = report.brightness {
+            let nits = bright.nits.map { " · \($0) nits" } ?? ""
+            let item = makeActionItem("High brightness (\(bright.percent)%\(nits)) — Displays…", action: #selector(openDisplaysSettings))
+            item.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+
+        if report.isThermalElevated {
+            addInfo("Thermal pressure: \(report.thermalLevel.rawValue)")
+        }
+
+        // One-click Save Battery Now
+        if report.canQuickSaveBattery {
+            menu.addItem(.separator())
+            var parts: [String] = []
+            if !report.watchlistMatches.isEmpty {
+                parts.append("quit \(report.watchlistMatches.count) app(s)")
+            }
+            if !report.staleProcesses.isEmpty {
+                parts.append("clean \(report.staleProcesses.count) stale")
+            }
+            let saveItem = makeActionItem(
+                "Save Battery Now (\(parts.joined(separator: ", ")))",
+                action: #selector(saveBatteryNow(_:))
+            )
+            saveItem.representedObject = report
+            saveItem.image = NSImage(systemSymbolName: "bolt.shield", accessibilityDescription: nil)
+            menu.addItem(saveItem)
+        }
+
         menu.addItem(.separator())
 
-        // Section 1: Watchlist apps (on battery or after manual scan)
+        // Section: Duplicate container runtimes
+        if let dup = report.duplicateRuntimes {
+            addSectionTitle("DUPLICATE CONTAINER RUNTIMES")
+            addInfo("\(dup.summary) are both running")
+            for rt in dup.runtimes {
+                let quit = makeActionItem(
+                    "Quit \(rt.appName) (\(Formatting.cpu(rt.totalCPUPercent)), \(Formatting.memory(bytes: rt.totalResidentBytes)))",
+                    action: #selector(quitWatchlistApp(_:))
+                )
+                quit.representedObject = rt
+                menu.addItem(quit)
+            }
+            let snooze = makeActionItem("Snooze warning 1 hour", action: #selector(snoozeItem(_:)))
+            snooze.representedObject = "duplicate-runtimes"
+            menu.addItem(snooze)
+            menu.addItem(.separator())
+        }
+
+        // Section: Sleep blockers
+        if !report.sleepAssertions.isEmpty {
+            addSectionTitle("PREVENTING SLEEP")
+            for assertion in report.sleepAssertions {
+                let shortReason = assertion.reason.count > 42
+                    ? String(assertion.reason.prefix(40)) + "…"
+                    : assertion.reason
+                let item = NSMenuItem(
+                    title: "\(assertion.processName) — \(shortReason)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                sub.addItem(disabledInfo("PID \(assertion.pid)  •  \(assertion.assertionType)"))
+                sub.addItem(.separator())
+
+                let quit = makeActionItem("Quit \(assertion.processName)", action: #selector(quitAssertionApp(_:)))
+                quit.representedObject = assertion
+                sub.addItem(quit)
+
+                let snooze = makeActionItem("Snooze 1 hour", action: #selector(snoozeItem(_:)))
+                snooze.representedObject = assertion.processName
+                sub.addItem(snooze)
+
+                let ignore = makeActionItem("Always ignore \(assertion.processName)", action: #selector(ignoreItem(_:)))
+                ignore.representedObject = assertion.processName
+                sub.addItem(ignore)
+
+                item.submenu = sub
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
+
+        // Section: Watchlist apps
         if !report.watchlistMatches.isEmpty {
             addSectionTitle("HEAVY APPS RUNNING")
             for match in report.watchlistMatches {
@@ -174,44 +301,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        // Section 2: Sustained high-CPU processes
+        // Section: Sustained high-CPU processes
         if !report.heavyAlerts.isEmpty {
             addSectionTitle("SUSTAINED HIGH CPU")
             for alert in report.heavyAlerts {
                 let s = alert.sample
                 let title = "\(s.displayName)  (\(Formatting.cpu(s.cpuPercent)), \(Formatting.memory(bytes: s.residentBytes)))"
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                let sub = NSMenu()
-                sub.autoenablesItems = false
-
-                sub.addItem(disabledInfo("PID \(s.pid)  •  \(alert.consecutiveSamples) samples  •  \(s.name)"))
-                sub.addItem(.separator())
-
-                if let appName = s.appName {
-                    let quit = makeActionItem("Quit \(appName)", action: #selector(quitSampleApp(_:)))
-                    quit.representedObject = s
-                    sub.addItem(quit)
-                }
-
-                let term = makeActionItem("Terminate PID \(s.pid) (SIGTERM)", action: #selector(terminateSample(_:)))
-                term.representedObject = s
-                sub.addItem(term)
-
-                let snooze = makeActionItem("Snooze 1 hour", action: #selector(snoozeItem(_:)))
-                snooze.representedObject = s.displayName
-                sub.addItem(snooze)
-
-                let ignore = makeActionItem("Always ignore \(s.displayName)", action: #selector(ignoreItem(_:)))
-                ignore.representedObject = s.displayName
-                sub.addItem(ignore)
-
-                item.submenu = sub
+                item.submenu = buildProcessSubmenu(sample: s, extraInfo: "\(alert.consecutiveSamples) samples")
                 menu.addItem(item)
             }
             menu.addItem(.separator())
         }
 
-        // Section 3: Stale background helpers (Codex/ChatGPT preset)
+        // Section: Stale background helpers (AI tools, dev servers, custom rules)
         if !report.staleProcesses.isEmpty {
             addSectionTitle("STALE HELPERS")
             let mem = String(format: "%.0f MB", report.totalStaleMemoryMB)
@@ -225,16 +328,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
             for group in report.staleGroups {
                 let oldest = group.items.first.map { Formatting.age(seconds: $0.ageSeconds) } ?? ""
-                addInfo("  • \(group.items.count)× \(group.reason.rawValue) (up to \(oldest))")
+                let groupItem = NSMenuItem(
+                    title: "  • \(group.items.count)× \(group.reason.label) (up to \(oldest))",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                let cleanGroup = makeActionItem("Clean these \(group.items.count)", action: #selector(cleanAllStale(_:)))
+                cleanGroup.representedObject = group.items
+                sub.addItem(cleanGroup)
+                sub.addItem(.separator())
+                for sp in group.items.prefix(10) {
+                    sub.addItem(disabledInfo("PID \(sp.sample.pid)  •  \(Formatting.age(seconds: sp.ageSeconds))  •  \(Formatting.memory(bytes: sp.sample.residentBytes))"))
+                }
+                groupItem.submenu = sub
+                menu.addItem(groupItem)
             }
             menu.addItem(.separator())
         }
 
-        // Section 4: Clean status or Top CPU processes
+        // Clean status
         if report.totalAlertCount == 0 && b.source == .battery {
             addInfo("All clear — no runaway or stale processes")
         }
 
+        // Top CPU processes
         if !report.topProcesses.isEmpty {
             let topItem = NSMenuItem(title: "Top CPU Processes", action: nil, keyEquivalent: "")
             let sub = NSMenu()
@@ -242,18 +361,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             for s in report.topProcesses {
                 let label = "\(Formatting.cpu(s.cpuPercent).padding(toLength: 6, withPad: " ", startingAt: 0)) \(s.displayName)  (\(Formatting.memory(bytes: s.residentBytes)))"
                 let row = NSMenuItem(title: label, action: nil, keyEquivalent: "")
-                let rowSub = NSMenu()
-                rowSub.autoenablesItems = false
-                rowSub.addItem(disabledInfo("PID \(s.pid)  •  \(s.name)"))
-                if let appName = s.appName {
-                    let quit = makeActionItem("Quit \(appName)", action: #selector(quitSampleApp(_:)))
-                    quit.representedObject = s
-                    rowSub.addItem(quit)
-                }
-                let term = makeActionItem("Terminate PID \(s.pid)", action: #selector(terminateSample(_:)))
-                term.representedObject = s
-                rowSub.addItem(term)
-                row.submenu = rowSub
+                row.submenu = buildProcessSubmenu(sample: s, extraInfo: nil)
                 sub.addItem(row)
             }
             topItem.submenu = sub
@@ -263,29 +371,71 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Actions
-        let scan = makeActionItem("Scan Now", action: #selector(scanNow), key: "r")
-        menu.addItem(scan)
-
-        let am = makeActionItem("Open Activity Monitor", action: #selector(openActivityMonitor))
-        menu.addItem(am)
-
-        let checkUpdates = makeActionItem(
+        menu.addItem(makeActionItem("Scan Now", action: #selector(scanNow), key: "r"))
+        menu.addItem(makeActionItem("Open Activity Monitor", action: #selector(openActivityMonitor)))
+        menu.addItem(makeActionItem(
             updates.isAvailable ? "Check for Updates…" : "View Releases on GitHub…",
             action: #selector(checkForUpdates(_:))
-        )
-        menu.addItem(checkUpdates)
+        ))
 
-        // Settings submenu
         menu.addItem(buildSettingsSubmenu())
 
         menu.addItem(.separator())
         menu.addItem(makeActionItem("Quit LeanBattery", action: #selector(quitSelf), key: "q"))
     }
 
+    private func buildProcessSubmenu(sample s: ProcessSample, extraInfo: String?) -> NSMenu {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let meta = extraInfo.map { "PID \(s.pid)  •  \($0)  •  \(s.name)" } ?? "PID \(s.pid)  •  \(s.name)"
+        sub.addItem(disabledInfo(meta))
+        sub.addItem(.separator())
+
+        if let appName = s.appName {
+            let quit = makeActionItem("Quit \(appName)", action: #selector(quitSampleApp(_:)))
+            quit.representedObject = s
+            sub.addItem(quit)
+
+            let alreadyWatched = settings.watchlistApps.contains { $0.caseInsensitiveCompare(appName) == .orderedSame }
+            if !alreadyWatched && appName != "LeanBattery" {
+                let watch = makeActionItem("Add \(appName) to Watchlist", action: #selector(addToWatchlist(_:)))
+                watch.representedObject = appName
+                sub.addItem(watch)
+            }
+        }
+
+        let term = makeActionItem("Terminate PID \(s.pid) (SIGTERM)", action: #selector(terminateSample(_:)))
+        term.representedObject = s
+        sub.addItem(term)
+
+        let snooze = makeActionItem("Snooze 1 hour", action: #selector(snoozeItem(_:)))
+        snooze.representedObject = s.displayName
+        sub.addItem(snooze)
+
+        let ignore = makeActionItem("Always ignore \(s.displayName)", action: #selector(ignoreItem(_:)))
+        ignore.representedObject = s.displayName
+        sub.addItem(ignore)
+
+        return sub
+    }
+
     private func buildSettingsSubmenu() -> NSMenuItem {
         let root = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         sub.autoenablesItems = false
+
+        // Menu bar display mode
+        let displayItem = NSMenuItem(title: "Menu Bar Display", action: nil, keyEquivalent: "")
+        let displaySub = NSMenu()
+        displaySub.autoenablesItems = false
+        for mode in MenuBarDisplayMode.allCases {
+            let opt = makeActionItem(mode.label, action: #selector(setDisplayMode(_:)))
+            opt.representedObject = mode.rawValue
+            opt.state = settings.menuBarDisplayMode == mode ? .on : .off
+            displaySub.addItem(opt)
+        }
+        displayItem.submenu = displaySub
+        sub.addItem(displayItem)
 
         // Poll interval
         let intervalItem = NSMenuItem(title: "Poll Interval (Battery)", action: nil, keyEquivalent: "")
@@ -313,33 +463,42 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         threshItem.submenu = threshSub
         sub.addItem(threshItem)
 
+        // Watchlist submenu
+        let watchItem = NSMenuItem(title: "Watchlist (\(settings.watchlistApps.count))", action: nil, keyEquivalent: "")
+        let watchSub = NSMenu()
+        watchSub.autoenablesItems = false
+        if settings.watchlistApps.isEmpty {
+            watchSub.addItem(disabledInfo("Empty — add apps via Top CPU Processes"))
+        } else {
+            for app in settings.watchlistApps {
+                let row = makeActionItem("Remove \(app)", action: #selector(removeFromWatchlist(_:)))
+                row.representedObject = app
+                watchSub.addItem(row)
+            }
+        }
+        watchItem.submenu = watchSub
+        sub.addItem(watchItem)
+
         sub.addItem(.separator())
 
-        let watts = makeActionItem("Show Watts in Menu Bar", action: #selector(toggleShowWatts))
-        watts.state = settings.showWattsInMenuBar ? .on : .off
-        sub.addItem(watts)
+        // Detection toggles
+        sub.addItem(makeToggle("Detect Stale AI Tool Helpers", on: settings.enableAIToolStaleRules, action: #selector(toggleAIToolRules)))
+        sub.addItem(makeToggle("Detect Idle Dev Servers (2h+)", on: settings.enableDevServerStaleRules, action: #selector(toggleDevServerRules)))
+        sub.addItem(makeToggle("Warn on Duplicate Container Runtimes", on: settings.warnDuplicateRuntimes, action: #selector(toggleDuplicateRuntimes)))
+        sub.addItem(makeToggle("Warn on Sleep-Blocking Apps", on: settings.warnSleepBlockers, action: #selector(toggleSleepBlockers)))
+        sub.addItem(makeToggle("Warn on High Brightness (≥350 nits)", on: settings.warnHighBrightness, action: #selector(toggleHighBrightness)))
+        sub.addItem(makeToggle("Warn on Thermal Pressure", on: settings.warnThermalPressure, action: #selector(toggleThermalPressure)))
+        sub.addItem(makeActionItem("Edit Custom Rules JSON…", action: #selector(openCustomRulesFile)))
 
-        let codex = makeActionItem("Detect Stale Codex Helpers", action: #selector(toggleCodexRules))
-        codex.state = settings.enableCodexStaleRules ? .on : .off
-        sub.addItem(codex)
+        sub.addItem(.separator())
 
-        let notify = makeActionItem("Notify on Unplug (if alerts)", action: #selector(toggleNotify))
-        notify.state = settings.notifyOnBatterySwitch ? .on : .off
-        sub.addItem(notify)
-
-        let login = makeActionItem("Launch at Login", action: #selector(toggleLaunchAtLogin))
-        login.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
-        sub.addItem(login)
+        sub.addItem(makeToggle("Notify on Unplug (if alerts)", on: settings.notifyOnBatterySwitch, action: #selector(toggleNotify)))
+        sub.addItem(makeToggle("Launch at Login", on: SMAppService.mainApp.status == .enabled, action: #selector(toggleLaunchAtLogin)))
 
         if updates.isAvailable {
             sub.addItem(.separator())
-            let autoCheck = makeActionItem("Check for Updates Automatically", action: #selector(toggleAutoCheckUpdates))
-            autoCheck.state = updates.automaticallyChecks ? .on : .off
-            sub.addItem(autoCheck)
-
-            let autoDownload = makeActionItem("Download Updates Automatically", action: #selector(toggleAutoDownloadUpdates))
-            autoDownload.state = updates.automaticallyDownloads ? .on : .off
-            sub.addItem(autoDownload)
+            sub.addItem(makeToggle("Check for Updates Automatically", on: updates.automaticallyChecks, action: #selector(toggleAutoCheckUpdates)))
+            sub.addItem(makeToggle("Download Updates Automatically", on: updates.automaticallyDownloads, action: #selector(toggleAutoDownloadUpdates)))
         }
 
         if !settings.ignoredNames.filter({ !AppSettings.defaultIgnored.contains($0) }).isEmpty {
@@ -403,6 +562,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return item
     }
 
+    private func makeToggle(_ title: String, on: Bool, action: Selector) -> NSMenuItem {
+        let item = makeActionItem(title, action: action)
+        item.state = on ? .on : .off
+        return item
+    }
+
     private func persist(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
         settingsStore.save(settings)
@@ -410,7 +575,59 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         updateStatusButton()
     }
 
+    private func postInfoNotification(title: String, body: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let req = UNNotificationRequest(
+            identifier: "com.mattivilola.leanbattery.saved",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req)
+    }
+
     // MARK: - Actions
+
+    @objc private func saveBatteryNow(_ sender: NSMenuItem) {
+        guard let report = sender.representedObject as? AnalysisReport else { return }
+        let beforeWatts = BatteryReader.read().displayWatts
+
+        var quitCount = 0
+        for match in report.watchlistMatches {
+            if ProcessActions.quitApp(named: match.appName, representativePID: match.representativePID) {
+                quitCount += 1
+            }
+        }
+        let cleanedCount = ProcessActions.terminateStale(report.staleProcesses)
+
+        var parts: [String] = []
+        if quitCount > 0 { parts.append("Quit \(quitCount) app(s)") }
+        if cleanedCount > 0 { parts.append("cleaned \(cleanedCount) stale helper(s)") }
+        let summary = parts.isEmpty ? "Nothing to stop" : parts.joined(separator: ", ")
+        lastSavedNote = (summary, Date().addingTimeInterval(120))
+
+        // Quick scan to refresh menu, then measure wattage delta after 12s.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.monitor.scanNow()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+            guard let self else { return }
+            self.monitor.scanNow()
+            let afterWatts = BatteryReader.read().displayWatts
+            let body: String
+            if let before = beforeWatts, let after = afterWatts {
+                let delta = before - after
+                let deltaText = delta > 0.3 ? " (saved ~\(Formatting.watts(delta)))" : ""
+                body = "\(summary) · \(Formatting.watts(before)) → \(Formatting.watts(after))\(deltaText)"
+            } else {
+                body = summary
+            }
+            self.lastSavedNote = (body, Date().addingTimeInterval(120))
+            self.postInfoNotification(title: "LeanBattery Cleanup Done", body: body)
+        }
+    }
 
     @objc private func scanNow() {
         monitor.scanNow()
@@ -420,8 +637,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         ProcessActions.openBatterySettings()
     }
 
+    @objc private func openDisplaysSettings() {
+        ProcessActions.openDisplaysSettings()
+    }
+
     @objc private func openActivityMonitor() {
         ProcessActions.openActivityMonitor()
+    }
+
+    @objc private func openCustomRulesFile() {
+        ProcessActions.openCustomRulesFile()
     }
 
     @objc private func checkForUpdates(_ sender: Any?) {
@@ -439,6 +664,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func quitWatchlistApp(_ sender: NSMenuItem) {
         guard let match = sender.representedObject as? WatchlistMatch else { return }
         ProcessActions.quitApp(named: match.appName, representativePID: match.representativePID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.monitor.scanNow()
+        }
+    }
+
+    @objc private func quitAssertionApp(_ sender: NSMenuItem) {
+        guard let assertion = sender.representedObject as? SleepAssertion else { return }
+        ProcessActions.quitApp(named: assertion.processName, representativePID: assertion.pid)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.monitor.scanNow()
         }
@@ -484,12 +717,28 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         monitor.scanNow()
     }
 
+    @objc private func addToWatchlist(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        persist { s in
+            if !s.watchlistApps.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                s.watchlistApps.append(name)
+            }
+        }
+        monitor.scanNow()
+    }
+
     @objc private func removeFromWatchlist(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
         persist { s in
             s.watchlistApps.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
         }
         monitor.scanNow()
+    }
+
+    @objc private func setDisplayMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = MenuBarDisplayMode(rawValue: raw) else { return }
+        persist { $0.menuBarDisplayMode = mode }
     }
 
     @objc private func setPollInterval(_ sender: NSMenuItem) {
@@ -500,12 +749,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         persist { $0.cpuThresholdPercent = Double(sender.tag) }
     }
 
-    @objc private func toggleShowWatts() {
-        persist { $0.showWattsInMenuBar.toggle() }
+    @objc private func toggleAIToolRules() {
+        persist { $0.enableAIToolStaleRules.toggle() }
+        monitor.scanNow()
     }
 
-    @objc private func toggleCodexRules() {
-        persist { $0.enableCodexStaleRules.toggle() }
+    @objc private func toggleDevServerRules() {
+        persist { $0.enableDevServerStaleRules.toggle() }
+        monitor.scanNow()
+    }
+
+    @objc private func toggleDuplicateRuntimes() {
+        persist { $0.warnDuplicateRuntimes.toggle() }
+        monitor.scanNow()
+    }
+
+    @objc private func toggleSleepBlockers() {
+        persist { $0.warnSleepBlockers.toggle() }
+        monitor.scanNow()
+    }
+
+    @objc private func toggleHighBrightness() {
+        persist { $0.warnHighBrightness.toggle() }
+        monitor.scanNow()
+    }
+
+    @objc private func toggleThermalPressure() {
+        persist { $0.warnThermalPressure.toggle() }
         monitor.scanNow()
     }
 
@@ -522,7 +792,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 try service.register()
             }
         } catch {
-            // Silently ignore if running outside a signed/registered .app bundle.
+            // Silently ignore if running outside a registered .app bundle.
         }
     }
 

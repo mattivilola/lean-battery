@@ -44,6 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func postUnplugNotificationIfNeeded(report: AnalysisReport) {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         var lines: [String] = []
+        if let dup = report.duplicateRuntimes {
+            lines.append("Duplicate runtimes: \(dup.summary)")
+        }
         if !report.watchlistMatches.isEmpty {
             let names = report.watchlistMatches.map(\.appName).joined(separator: ", ")
             lines.append("Heavy apps running: \(names)")
@@ -51,8 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !report.staleProcesses.isEmpty {
             lines.append("\(report.staleProcesses.count) stale helper(s) ready to clean")
         }
+        if !report.sleepAssertions.isEmpty {
+            lines.append("\(report.sleepAssertions.count) app(s) blocking sleep")
+        }
         if !report.battery.isLowPowerMode {
             lines.append("Low Power Mode is off")
+        }
+        if report.isHighBrightness, let b = report.brightness {
+            let nits = b.nits.map { " (\($0) nits)" } ?? ""
+            lines.append("Brightness is high: \(b.percent)%\(nits)")
         }
         guard !lines.isEmpty else { return }
 

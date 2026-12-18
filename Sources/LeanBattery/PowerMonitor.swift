@@ -9,6 +9,7 @@ final class PowerMonitor: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.mattivilola.leanbattery.monitor", qos: .utility)
     private let sampler = ProcessSampler(currentUserOnly: true)
+    private let customRulesLoader = CustomRulesLoader()
     private var analyzer = ProcessAnalyzer()
     private var settings: AppSettings
     private let onReport: ReportHandler
@@ -18,6 +19,7 @@ final class PowerMonitor: @unchecked Sendable {
     private var lastPowerSource: PowerSource = .unknown
     private var latestReport: AnalysisReport?
     private var lowPowerObserver: NSObjectProtocol?
+    private var thermalObserver: NSObjectProtocol?
 
     init(settings: AppSettings, onReport: @escaping ReportHandler) {
         self.settings = settings
@@ -37,9 +39,17 @@ final class PowerMonitor: @unchecked Sendable {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
 
-        // Observe Low Power Mode changes.
+        // Observe Low Power Mode and thermal pressure changes (zero polling).
         lowPowerObserver = NotificationCenter.default.addObserver(
             forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refreshBatteryOnly()
+        }
+
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
@@ -61,6 +71,10 @@ final class PowerMonitor: @unchecked Sendable {
         if let observer = lowPowerObserver {
             NotificationCenter.default.removeObserver(observer)
             lowPowerObserver = nil
+        }
+        if let observer = thermalObserver {
+            NotificationCenter.default.removeObserver(observer)
+            thermalObserver = nil
         }
     }
 
@@ -94,6 +108,8 @@ final class PowerMonitor: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             let battery = BatteryReader.read()
+            let thermal = SystemSignals.currentThermalLevel()
+            let isThermalElevated = self.settings.warnThermalPressure && thermal.isElevated
             let report: AnalysisReport
             if let prev = self.latestReport {
                 report = AnalysisReport(
@@ -102,7 +118,13 @@ final class PowerMonitor: @unchecked Sendable {
                     heavyAlerts: prev.heavyAlerts,
                     staleProcesses: prev.staleProcesses,
                     watchlistMatches: prev.watchlistMatches,
-                    topProcesses: prev.topProcesses
+                    topProcesses: prev.topProcesses,
+                    sleepAssertions: prev.sleepAssertions,
+                    duplicateRuntimes: prev.duplicateRuntimes,
+                    brightness: prev.brightness,
+                    isHighBrightness: prev.isHighBrightness,
+                    thermalLevel: thermal,
+                    isThermalElevated: isThermalElevated
                 )
             } else {
                 report = AnalysisReport(
@@ -111,7 +133,9 @@ final class PowerMonitor: @unchecked Sendable {
                     heavyAlerts: [],
                     staleProcesses: [],
                     watchlistMatches: [],
-                    topProcesses: []
+                    topProcesses: [],
+                    thermalLevel: thermal,
+                    isThermalElevated: isThermalElevated
                 )
             }
             self.latestReport = report
@@ -182,10 +206,19 @@ final class PowerMonitor: @unchecked Sendable {
         let now = Date()
         let battery = prefetchedBattery ?? BatteryReader.read(now: now)
         let samples = sampler.sample(now: now)
+        let sleepAssertions = settings.warnSleepBlockers ? SystemSignals.readSleepBlockers() : []
+        let brightness = settings.warnHighBrightness ? SystemSignals.readBrightness() : nil
+        let thermal = SystemSignals.currentThermalLevel()
+        let customRules = customRulesLoader.loadRules()
+
         let report = analyzer.analyze(
             samples: samples,
             battery: battery,
             settings: settings,
+            sleepAssertions: sleepAssertions,
+            brightness: brightness,
+            thermalLevel: thermal,
+            customRules: customRules,
             now: now
         )
         latestReport = report
