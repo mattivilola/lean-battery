@@ -16,6 +16,10 @@
   <a href="LICENSE">MIT License</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshot-popover.jpg" width="360" alt="LeanBattery v0.3.0 dark amber menu bar popover" />
+</p>
+
 Part of the **Lean** macOS app family (alongside [LeanTerm](https://github.com/mattivilola/lean-term) and [Lean Memo](https://github.com/mattivilola/lean-memo)).
 
 ## Why LeanBattery?
