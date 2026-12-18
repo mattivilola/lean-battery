@@ -27,7 +27,7 @@ LeanBattery is engineered to stay invisible:
 - **0.0% CPU on AC power** — the timer is completely stopped while plugged in; it wakes only on `IOKit`'s plug/unplug notification.
 - **No `sudo`, no `powermetrics`, no `ps`/`top` forks** — reads `IOKit` (`AppleSmartBattery`, `AppleARMBacklight`, `IOPMCopyAssertionsByProcess`) and `libproc` (`proc_pidinfo`) directly in-process (~1–2 ms per scan).
 - **Coarse coalesced polling on battery** — scans every 30s (or 60s / 120s) with generous leeway so macOS runs it on efficiency cores.
-- **Pure AppKit (`NSStatusItem` + `NSMenu`)** — zero SwiftUI `AttributeGraph`, zero `TimelineView`, zero animations. The menu is built only when you click it.
+- **Pure AppKit dark popover (`NSPopover` + `NSStackView`)** — battery-saver warm-black + amber phosphor UI matching the app icon, with a 12-segment battery bar, zero SwiftUI `AttributeGraph`, zero `TimelineView`, and zero animations. The entire view hierarchy is torn down the instant you close the popover.
 - **Zero telemetry, no accounts, MIT licensed** — pure Apple frameworks plus [Sparkle 2](release/SPARKLE-LICENSE.txt) for signed auto-updates.
 
 ## Features
@@ -49,11 +49,31 @@ LeanBattery is engineered to stay invisible:
 
 ## Install
 
-Download the latest signed and notarized **`LeanBattery.dmg`** from [GitHub Releases](https://github.com/mattivilola/lean-battery/releases/latest), open it, and drag **LeanBattery** into **Applications**.
+### Homebrew (recommended)
+
+```bash
+brew install --cask mattivilola/tap/leanbattery
+```
+
+### Direct Download
+
+Download the latest signed and notarized universal **`LeanBattery.dmg`** (Apple Silicon + Intel) from [GitHub Releases](https://github.com/mattivilola/lean-battery/releases/latest), open it, and drag **LeanBattery** into **Applications**.
+
+## CLI Mode
+
+LeanBattery includes a headless CLI (automatically available as `leanbattery` when installed via Homebrew):
+
+```bash
+leanbattery --status            # Battery snapshot, alerts & top CPU
+leanbattery --status --json     # JSON output for scripts / Raycast / Alfred
+leanbattery --clean --dry-run   # Preview stale helpers that would be stopped
+leanbattery --clean             # Terminate stale helpers (PID-verified SIGTERM)
+leanbattery --clean --include-watchlist
+```
 
 ## Requirements
 
-- macOS 14.0+ (Sonoma or newer, Apple Silicon)
+- macOS 14.0+ (Sonoma or newer, Apple Silicon & Intel)
 - Swift 6.0+ (to build from source)
 
 ## Build & Run

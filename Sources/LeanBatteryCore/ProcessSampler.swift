@@ -88,7 +88,9 @@ public final class ProcessSampler: @unchecked Sendable {
                 }
             }
             let name = !comm.isEmpty ? comm : (path as NSString).lastPathComponent
-            let appName = extractAppName(from: path)
+            // Don't attribute detached bundled CLI helpers (like git fsmonitor--daemon) to a GUI app.
+            let isDetachedCLI = name == "git" || path.contains("/git-core/")
+            let appName = isDetachedCLI ? nil : extractAppName(from: path)
 
             // Only query KERN_PROCARGS2 for node/helper/codex processes to keep overhead minimal.
             let needsArgs = Self.shouldReadCommandLine(name: name, path: path)

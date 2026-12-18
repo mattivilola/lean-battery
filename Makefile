@@ -7,7 +7,7 @@ ifeq ($(VERSION_FILE),)
 $(error VERSION file is missing or empty)
 endif
 
-.PHONY: help build run test icon release publish install clean
+.PHONY: help build run test icon doctor release publish cask install clean
 
 help:
 	@printf '%s\n' \
@@ -15,8 +15,10 @@ help:
 	  'run      Build and launch the local development LeanBattery.app' \
 	  'test     Run LeanBatteryCore Swift tests' \
 	  'icon     Rebuild branding/AppIcon.icns from branding/sources/app-icon-1024.png' \
-	  'release  Build, Developer ID sign, notarize, staple DMG/ZIP, and generate appcast.xml' \
-	  'publish  Upload staged release artifacts to GitHub Releases' \
+	  'doctor   Verify signing identity, notary profile, Sparkle key, and CLI tools' \
+	  'release  Build universal (arm64+x86_64), sign, notarize, staple DMG/ZIP + appcast.xml' \
+	  'publish  Upload staged release artifacts to GitHub Releases (notes from CHANGELOG.md)' \
+	  'cask     Print Homebrew Cask formula for the staged release' \
 	  'install  Copy the staged notarized app (or dev app) into /Applications' \
 	  'clean    Remove .build, .cache, and dist directories'
 
@@ -32,11 +34,17 @@ test:
 icon:
 	./script/build_icon.sh
 
+doctor:
+	./script/release.sh doctor
+
 release:
 	./script/release.sh release
 
 publish:
 	./script/release.sh publish
+
+cask:
+	./script/release.sh cask
 
 install:
 	@if [ -d "dist/releases/v$(VERSION)/LeanBattery.app" ]; then \

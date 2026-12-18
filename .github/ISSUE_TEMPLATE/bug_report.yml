@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a bug, unexpected alert, or CPU usage regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: LeanBattery & macOS Version
+      placeholder: "LeanBattery 0.2.0, macOS 15.2 (M3 Max)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Optional CLI / top output
+      description: Paste `LeanBattery --status` or `top` stats (omit any sensitive paths/args).

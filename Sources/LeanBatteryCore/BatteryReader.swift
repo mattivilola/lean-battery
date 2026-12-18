@@ -92,14 +92,14 @@ public enum BatteryReader {
         let cycleCount = dict["CycleCount"] as? Int
 
         var maxCapacityPercent: Int?
-        if let batteryData = dict["BatteryData"] as? [String: Any],
-           let rawMax = (batteryData["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue,
-           let design = (dict["DesignCapacity"] as? NSNumber)?.doubleValue,
-           design > 0 {
-            maxCapacityPercent = min(100, Int((rawMax / design * 100.0).rounded()))
-        } else if let rawMax = (dict["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue,
-                  let design = (dict["DesignCapacity"] as? NSNumber)?.doubleValue,
-                  design > 0 {
+        let batteryData = dict["BatteryData"] as? [String: Any]
+        let design = (dict["DesignCapacity"] as? NSNumber)?.doubleValue
+            ?? (batteryData?["DesignCapacity"] as? NSNumber)?.doubleValue
+        let nominalOrRaw = (dict["NominalChargeCapacity"] as? NSNumber)?.doubleValue
+            ?? (batteryData?["NominalChargeCapacity"] as? NSNumber)?.doubleValue
+            ?? (batteryData?["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue
+            ?? (dict["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue
+        if let rawMax = nominalOrRaw, let design, design > 0 {
             maxCapacityPercent = min(100, Int((rawMax / design * 100.0).rounded()))
         }
 

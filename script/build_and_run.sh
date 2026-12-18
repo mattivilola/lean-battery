@@ -45,8 +45,13 @@ if [[ "$MODE" == "--test" ]]; then
   exit 0
 fi
 
-swift build "${SPM[@]}" -c release --product LeanBattery
-BIN_PATH="$(swift build "${SPM[@]}" -c release --show-bin-path)/LeanBattery"
+BUILD_FLAGS=("${SPM[@]}" -c release)
+if [[ "$RELEASE_BUILD" == "1" || "${LEANBATTERY_UNIVERSAL:-0}" == "1" ]]; then
+  BUILD_FLAGS+=(--arch arm64 --arch x86_64)
+fi
+
+swift build "${BUILD_FLAGS[@]}" --product LeanBattery
+BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)/LeanBattery"
 
 APP_DIR="$ROOT_DIR/dist/LeanBattery.app"
 rm -rf "$APP_DIR"

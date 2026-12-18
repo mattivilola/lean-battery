@@ -2,6 +2,15 @@
 
 All notable changes to LeanBattery will be documented in this file.
 
+## 0.3.0 - 2026-12-18
+
+- **New battery-saver dark popover UI:** Pure AppKit `NSPopover` styled in warm near-black + amber phosphor CRT accents matching the LeanBattery app icon, featuring a 12-segment retro-modern battery bar, color-coded live wattage readout, inline app icons & mini CPU bars, one-click Quit/Clean pills, and a compact footer toolbar. Zero SwiftUI, zero animations — the entire view hierarchy is released when closed (`0.0%` idle CPU, `0` idle wakeups). Right-click the menu bar icon for quick Settings.
+- **CLI mode:** Headless `LeanBattery --status [--json]` and `LeanBattery --clean [--dry-run] [--include-watchlist]` for scripts, Alfred, and Raycast (automatically linked as `leanbattery` when installed via Homebrew).
+- **Watchlist app picker:** Add any app via **Settings → Watchlist → Add App…** (`NSOpenPanel`).
+- **Universal binary (`arm64` + `x86_64`):** Now supports both Apple Silicon and Intel Macs (macOS 14.0+).
+- **Homebrew Cask & release tooling:** Added `mattivilola/homebrew-tap` (`brew install --cask mattivilola/tap/leanbattery`), `make doctor` preflight check, `make cask`, and automated release notes from `CHANGELOG.md`.
+- **Fixes:** Stopped attributing detached `git fsmonitor--daemon` processes inside `GitKraken.app` as a running GitKraken GUI app; fixed battery max-capacity health % reading on Apple Silicon (`BatteryData.NominalChargeCapacity / DesignCapacity`).
+
 ## 0.2.0 - 2026-12-18
 
 - **One-click "Save Battery Now":** quits all watchlisted apps and cleans all stale helpers in one shot, then shows a before → after wattage summary (~12s later).
