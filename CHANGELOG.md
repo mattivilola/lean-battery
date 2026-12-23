@@ -2,6 +2,13 @@
 
 All notable changes to LeanBattery will be documented in this file.
 
+## 0.3.1 - 2026-12-23
+
+- **Fixed popover button clicks:** Fixed `PillButton` hit-testing and mouse event handling (`hitTest`, `mouseDown`/`mouseDragged`/`mouseUp`, `acceptsFirstMouse`) so clicking anywhere on **Clean**, **Clean All**, **Quit**, **Save Battery Now**, **Scan**, and footer buttons reliably triggers the action instead of being swallowed by child labels/icons.
+- **Tactile & live visual feedback for every action:** Buttons now show pressed states and immediate in-place busy labels (`Cleaning…`, `Quitting…`, `Scanning…`, `Saving battery…`), paired with a pinned status banner above the footer showing live progress, completion counts & reclaimed memory (e.g. `Cleaned 13 stale helpers (~51 MB)`), or clear warnings if a process couldn't be stopped. Scroll position is preserved across live updates.
+- **Verified stale-process cleanup & zombie filtering:** Cleanup now runs asynchronously off the main thread, verifies exit via PID + start-time checks (filtering zombie processes), escalates stubborn stale helpers from `SIGTERM` to `SIGKILL` after a brief grace period, and refreshes the popover immediately.
+- **Smarter sleep-blocker actions:** System-owned sleep-blocker daemons (such as `runningboardd`) now offer **Snooze** instead of a non-functional **Quit** button, while user-owned CLI blockers (such as `caffeinate`) can be stopped directly.
+
 ## 0.3.0 - 2026-12-18
 
 - **New battery-saver dark popover UI:** Pure AppKit `NSPopover` styled in warm near-black + amber phosphor CRT accents matching the LeanBattery app icon, featuring a 12-segment retro-modern battery bar, color-coded live wattage readout, inline app icons & mini CPU bars, one-click Quit/Clean pills, and a compact footer toolbar. Zero SwiftUI, zero animations — the entire view hierarchy is released when closed (`0.0%` idle CPU, `0` idle wakeups). Right-click the menu bar icon for quick Settings.

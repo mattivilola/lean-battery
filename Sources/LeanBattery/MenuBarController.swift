@@ -16,7 +16,9 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
     private let updates: Updates
     private var settings: AppSettings
     private var report: AnalysisReport?
-    private var lastSavedNote: (text: String, expiresAt: Date)?
+    private var activeFeedback: (feedback: ActionFeedback, expiresAt: Date?)?
+    private var feedbackDismissWorkItem: DispatchWorkItem?
+    private var isManualScanInFlight = false
 
     init(settingsStore: SettingsStore, monitor: PowerMonitor, updates: Updates, settings: AppSettings) {
         self.settingsStore = settingsStore
@@ -43,18 +45,63 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
         self.report = report
         updateStatusButton()
 
+        if isManualScanInFlight {
+            isManualScanInFlight = false
+            let alerts = report.totalAlertCount
+            let summary = alerts == 0
+                ? "Scan complete · All clear"
+                : "Scan complete · \(alerts) alert\(alerts == 1 ? "" : "s")"
+            storeFeedback(ActionFeedback(kind: .success, message: summary), autoClearAfter: 5)
+        }
+
         if popover.isShown, let vc = popover.contentViewController as? PopoverViewController {
-            vc.update(report: report, settings: settings, savedNote: activeSavedNote())
+            vc.update(report: report, settings: settings, feedback: currentFeedback())
             popover.contentSize = vc.preferredContentSize
         }
     }
 
-    private func activeSavedNote() -> String? {
-        if let note = lastSavedNote, note.expiresAt > Date() {
-            return note.text
+    private func currentFeedback() -> ActionFeedback? {
+        guard let entry = activeFeedback else { return nil }
+        if let exp = entry.expiresAt, exp <= Date() {
+            activeFeedback = nil
+            return nil
         }
-        lastSavedNote = nil
-        return nil
+        return entry.feedback
+    }
+
+    private func storeFeedback(_ feedback: ActionFeedback, autoClearAfter seconds: TimeInterval?) {
+        feedbackDismissWorkItem?.cancel()
+        feedbackDismissWorkItem = nil
+
+        let expiresAt = seconds.map { Date().addingTimeInterval($0) }
+        activeFeedback = (feedback, expiresAt)
+
+        if let seconds, popover.isShown {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if self.activeFeedback?.feedback == feedback {
+                    self.activeFeedback = nil
+                    if self.popover.isShown, let vc = self.popover.contentViewController as? PopoverViewController {
+                        vc.updateFeedbackOnly(nil)
+                        self.popover.contentSize = vc.preferredContentSize
+                    }
+                }
+            }
+            feedbackDismissWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+        }
+    }
+
+    private func showFeedback(_ feedback: ActionFeedback, autoClearAfter seconds: TimeInterval? = 8, fullReload: Bool = false) {
+        storeFeedback(feedback, autoClearAfter: seconds)
+        if popover.isShown, let vc = popover.contentViewController as? PopoverViewController {
+            if fullReload {
+                vc.update(report: buildFreshReport(), settings: settings, feedback: feedback)
+            } else {
+                vc.updateFeedbackOnly(feedback)
+            }
+            popover.contentSize = vc.preferredContentSize
+        }
     }
 
     // MARK: - Status Bar Button
@@ -147,7 +194,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
             report: freshReport,
             settings: settings,
             updatesAvailable: updates.isAvailable,
-            savedNote: activeSavedNote(),
+            feedback: currentFeedback(),
             delegate: self
         )
         popover.contentViewController = vc
@@ -157,7 +204,9 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
     }
 
     func popoverDidClose(_ notification: Notification) {
-        // Release the entire view hierarchy so 0 layers & 0 tracking areas stay alive when closed.
+        // Release the entire view hierarchy and cancel any UI dismiss timers so 0 layers & 0 timers stay alive when closed.
+        feedbackDismissWorkItem?.cancel()
+        feedbackDismissWorkItem = nil
         popover.contentViewController = nil
     }
 
@@ -208,6 +257,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
 
     func popoverDidRequestSaveBattery(_ report: AnalysisReport) {
         let beforeWatts = BatteryReader.read().displayWatts
+        showFeedback(ActionFeedback(kind: .working, message: "Saving battery…"), autoClearAfter: nil)
 
         var quitCount = 0
         for match in report.watchlistMatches {
@@ -215,38 +265,60 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
                 quitCount += 1
             }
         }
-        let cleanedCount = ProcessActions.terminateStale(report.staleProcesses)
 
-        var parts: [String] = []
-        if quitCount > 0 { parts.append("Quit \(quitCount) app(s)") }
-        if cleanedCount > 0 { parts.append("cleaned \(cleanedCount) stale") }
-        let summary = parts.isEmpty ? "Nothing to stop" : parts.joined(separator: ", ")
-        lastSavedNote = (summary, Date().addingTimeInterval(120))
-        if popover.isShown, let vc = popover.contentViewController as? PopoverViewController {
-            vc.update(report: buildFreshReport(), settings: settings, savedNote: summary)
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.monitor.scanNow()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+        let staleItems = report.staleProcesses
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            self.monitor.scanNow()
-            let afterWatts = BatteryReader.read().displayWatts
-            let body: String
-            if let before = beforeWatts, let after = afterWatts {
-                let delta = before - after
-                let deltaText = delta > 0.3 ? " (saved ~\(Formatting.watts(delta)))" : ""
-                body = "\(summary) · \(Formatting.watts(before)) → \(Formatting.watts(after))\(deltaText)"
-            } else {
-                body = summary
+            let cleanResult = await ProcessActions.terminateStaleVerified(staleItems)
+
+            var parts: [String] = []
+            if quitCount > 0 {
+                parts.append("Quit \(quitCount) app\(quitCount == 1 ? "" : "s")")
             }
-            self.lastSavedNote = (body, Date().addingTimeInterval(120))
-            self.postInfoNotification(title: "LeanBattery Cleanup Done", body: body)
+            if cleanResult.terminated > 0 {
+                let mem = Formatting.memory(bytes: cleanResult.freedBytes)
+                parts.append("cleaned \(cleanResult.terminated) stale (~\(mem))")
+            } else if cleanResult.alreadyGone > 0 {
+                parts.append("\(cleanResult.alreadyGone) already exited")
+            }
+            if cleanResult.failed > 0 {
+                parts.append("\(cleanResult.failed) couldn't stop")
+            }
+
+            let summary = parts.isEmpty ? "Nothing to stop" : parts.joined(separator: ", ")
+            let kind: ActionFeedbackKind = (cleanResult.failed > 0 && quitCount == 0 && cleanResult.terminated == 0)
+                ? .warning
+                : (parts.isEmpty ? .warning : .success)
+            self.showFeedback(ActionFeedback(kind: kind, message: summary), autoClearAfter: 60)
+            self.monitor.scanNow()
+
+            if quitCount > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.monitor.scanNow()
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+                guard let self else { return }
+                self.monitor.scanNow()
+                let afterWatts = BatteryReader.read().displayWatts
+                let body: String
+                if let before = beforeWatts, let after = afterWatts {
+                    let delta = before - after
+                    let deltaText = delta > 0.3 ? " (saved ~\(Formatting.watts(delta)))" : ""
+                    body = "\(summary) · \(Formatting.watts(before)) → \(Formatting.watts(after))\(deltaText)"
+                } else {
+                    body = summary
+                }
+                self.showFeedback(ActionFeedback(kind: kind, message: body), autoClearAfter: 60)
+                self.postInfoNotification(title: "LeanBattery Cleanup Done", body: body)
+            }
         }
     }
 
     func popoverDidRequestScan() {
+        isManualScanInFlight = true
+        showFeedback(ActionFeedback(kind: .working, message: "Scanning processes…"), autoClearAfter: nil)
         monitor.scanNow()
     }
 
@@ -280,22 +352,90 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
     }
 
     func popoverDidRequestQuitApp(name: String, pid: pid_t) {
-        ProcessActions.quitApp(named: name, representativePID: pid)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.monitor.scanNow()
+        showFeedback(ActionFeedback(kind: .working, message: "Quitting \(name)…"), autoClearAfter: nil)
+        let outcome = ProcessActions.quitAppWithOutcome(named: name, representativePID: pid)
+
+        switch outcome {
+        case .sentQuit:
+            showFeedback(ActionFeedback(kind: .success, message: "Sent Quit to \(name)"), autoClearAfter: 8)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.monitor.scanNow()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.monitor.scanNow()
+            }
+        case .terminated:
+            showFeedback(ActionFeedback(kind: .success, message: "Stopped \(name) (PID \(pid))"), autoClearAfter: 8)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.monitor.scanNow()
+            }
+        case .systemProtected:
+            showFeedback(
+                ActionFeedback(kind: .warning, message: "\(name) is a system process — use Snooze or Ignore"),
+                autoClearAfter: 10,
+                fullReload: true
+            )
+        case .notFound:
+            showFeedback(ActionFeedback(kind: .success, message: "\(name) is no longer running"), autoClearAfter: 6)
+            monitor.scanNow()
+        case .failed:
+            showFeedback(
+                ActionFeedback(kind: .warning, message: "Couldn't quit \(name) — try Activity Monitor or Ignore"),
+                autoClearAfter: 10,
+                fullReload: true
+            )
         }
     }
 
     func popoverDidRequestCleanStale(_ items: [StaleProcess]) {
-        let count = ProcessActions.terminateStale(items)
-        lastSavedNote = ("Cleaned \(count) stale helper(s)", Date().addingTimeInterval(60))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.monitor.scanNow()
+        let count = items.count
+        let noun = count == 1 ? "stale helper" : "stale helpers"
+        showFeedback(ActionFeedback(kind: .working, message: "Cleaning \(count) \(noun)…"), autoClearAfter: nil)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await ProcessActions.terminateStaleVerified(items)
+            let feedback = Self.formatCleanFeedback(result)
+            self.showFeedback(feedback, autoClearAfter: 12)
+            self.monitor.scanNow()
         }
     }
 
     func popoverDidRequestSnooze(name: String) {
+        let display = name == "duplicate-runtimes" ? "duplicate runtime warning" : name
+        showFeedback(ActionFeedback(kind: .success, message: "Snoozed \(display) for 1 hour"), autoClearAfter: 6)
         monitor.snooze(name: name, duration: 3600)
+    }
+
+    func popoverDidDismissFeedback() {
+        feedbackDismissWorkItem?.cancel()
+        feedbackDismissWorkItem = nil
+        activeFeedback = nil
+        if popover.isShown, let vc = popover.contentViewController as? PopoverViewController {
+            vc.updateFeedbackOnly(nil)
+            popover.contentSize = vc.preferredContentSize
+        }
+    }
+
+    private static func formatCleanFeedback(_ result: CleanResult) -> ActionFeedback {
+        if result.terminated > 0 && result.failed == 0 {
+            let noun = result.terminated == 1 ? "stale helper" : "stale helpers"
+            let mem = Formatting.memory(bytes: result.freedBytes)
+            let extra = result.alreadyGone > 0 ? " (\(result.alreadyGone) already exited)" : ""
+            return ActionFeedback(kind: .success, message: "Cleaned \(result.terminated) \(noun) (~\(mem))\(extra)")
+        }
+        if result.terminated == 0 && result.alreadyGone > 0 && result.failed == 0 {
+            let noun = result.alreadyGone == 1 ? "stale helper" : "stale helpers"
+            return ActionFeedback(kind: .success, message: "\(result.alreadyGone) \(noun) already exited")
+        }
+        if result.failed > 0 && result.succeededTotal > 0 {
+            return ActionFeedback(
+                kind: .warning,
+                message: "Cleaned \(result.succeededTotal) of \(result.targeted) (\(result.failed) still running)"
+            )
+        }
+        let noun = result.targeted == 1 ? "stale helper" : "stale helpers"
+        return ActionFeedback(kind: .warning, message: "Couldn't stop \(result.targeted) \(noun)")
     }
 
     func popoverDidRequestShowProcessMenu(sample s: ProcessSample, from view: NSView) {
@@ -356,9 +496,13 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
         sub.addItem(disabledInfo("PID \(assertion.pid)  •  \(assertion.assertionType)"))
         sub.addItem(.separator())
 
-        let quit = makeActionItem("Quit \(assertion.processName)", action: #selector(quitAssertionApp(_:)))
-        quit.representedObject = assertion
-        sub.addItem(quit)
+        if ProcessActions.isSystemProtected(pid: assertion.pid) {
+            sub.addItem(disabledInfo("System process (cannot quit)"))
+        } else {
+            let quit = makeActionItem("Quit \(assertion.processName)", action: #selector(quitAssertionApp(_:)))
+            quit.representedObject = assertion
+            sub.addItem(quit)
+        }
 
         let snooze = makeActionItem("Snooze 1 hour", action: #selector(snoozeItem(_:)))
         snooze.representedObject = assertion.processName
@@ -547,15 +691,24 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
 
     @objc private func terminateSample(_ sender: NSMenuItem) {
         guard let sample = sender.representedObject as? ProcessSample else { return }
-        ProcessActions.terminateSafely(sample: sample)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.monitor.scanNow()
+        showFeedback(ActionFeedback(kind: .working, message: "Terminating \(sample.displayName) (PID \(sample.pid))…"), autoClearAfter: nil)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await ProcessActions.terminateSingleVerified(sample: sample)
+            if result.terminated > 0 {
+                self.showFeedback(ActionFeedback(kind: .success, message: "Terminated \(sample.displayName) (PID \(sample.pid))"), autoClearAfter: 8)
+            } else if result.alreadyGone > 0 {
+                self.showFeedback(ActionFeedback(kind: .success, message: "\(sample.displayName) already exited"), autoClearAfter: 6)
+            } else {
+                self.showFeedback(ActionFeedback(kind: .warning, message: "Couldn't terminate \(sample.displayName) (PID \(sample.pid))"), autoClearAfter: 10)
+            }
+            self.monitor.scanNow()
         }
     }
 
     @objc private func snoozeItem(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
-        monitor.snooze(name: name, duration: 3600)
+        popoverDidRequestSnooze(name: name)
     }
 
     @objc private func ignoreItem(_ sender: NSMenuItem) {
@@ -565,6 +718,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
                 s.ignoredNames.append(name)
             }
         }
+        showFeedback(ActionFeedback(kind: .success, message: "Always ignoring \(name)"), autoClearAfter: 6)
         monitor.scanNow()
     }
 
@@ -591,6 +745,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
                 s.watchlistApps.append(name)
             }
         }
+        storeFeedback(ActionFeedback(kind: .success, message: "Added \(name) to watchlist"), autoClearAfter: 8)
         monitor.scanNow()
     }
 
@@ -601,6 +756,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
                 s.watchlistApps.append(name)
             }
         }
+        showFeedback(ActionFeedback(kind: .success, message: "Added \(name) to watchlist"), autoClearAfter: 6)
         monitor.scanNow()
     }
 
@@ -609,6 +765,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
         persist { s in
             s.watchlistApps.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
         }
+        showFeedback(ActionFeedback(kind: .success, message: "Removed \(name) from watchlist"), autoClearAfter: 6)
         monitor.scanNow()
     }
 
@@ -616,48 +773,58 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
         guard let raw = sender.representedObject as? String,
               let mode = MenuBarDisplayMode(rawValue: raw) else { return }
         persist { $0.menuBarDisplayMode = mode }
+        showFeedback(ActionFeedback(kind: .success, message: "Menu bar: \(mode.label)"), autoClearAfter: 5)
     }
 
     @objc private func setPollInterval(_ sender: NSMenuItem) {
         persist { $0.pollIntervalSeconds = sender.tag }
+        showFeedback(ActionFeedback(kind: .success, message: "Poll interval: \(sender.tag)s"), autoClearAfter: 5)
     }
 
     @objc private func setCPUThreshold(_ sender: NSMenuItem) {
         persist { $0.cpuThresholdPercent = Double(sender.tag) }
+        showFeedback(ActionFeedback(kind: .success, message: "CPU alert threshold: ≥ \(sender.tag)%"), autoClearAfter: 5)
     }
 
     @objc private func toggleAIToolRules() {
         persist { $0.enableAIToolStaleRules.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Stale AI helpers: \(settings.enableAIToolStaleRules ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleDevServerRules() {
         persist { $0.enableDevServerStaleRules.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Idle dev servers: \(settings.enableDevServerStaleRules ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleDuplicateRuntimes() {
         persist { $0.warnDuplicateRuntimes.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Duplicate runtimes warning: \(settings.warnDuplicateRuntimes ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleSleepBlockers() {
         persist { $0.warnSleepBlockers.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Sleep blockers warning: \(settings.warnSleepBlockers ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleHighBrightness() {
         persist { $0.warnHighBrightness.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "High brightness nudge: \(settings.warnHighBrightness ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleThermalPressure() {
         persist { $0.warnThermalPressure.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Thermal pressure warning: \(settings.warnThermalPressure ? "On" : "Off")"), autoClearAfter: 5)
         monitor.scanNow()
     }
 
     @objc private func toggleNotify() {
         persist { $0.notifyOnBatterySwitch.toggle() }
+        showFeedback(ActionFeedback(kind: .success, message: "Unplug notifications: \(settings.notifyOnBatterySwitch ? "On" : "Off")"), autoClearAfter: 5)
     }
 
     @objc private func toggleLaunchAtLogin() {
@@ -665,21 +832,25 @@ final class MenuBarController: NSObject, NSPopoverDelegate, PopoverActionDelegat
         do {
             if service.status == .enabled {
                 try service.unregister()
+                showFeedback(ActionFeedback(kind: .success, message: "Launch at Login: Off"), autoClearAfter: 5)
             } else {
                 try service.register()
+                showFeedback(ActionFeedback(kind: .success, message: "Launch at Login: On"), autoClearAfter: 5)
             }
         } catch {
-            // Silently ignore if running outside a registered .app bundle.
+            showFeedback(ActionFeedback(kind: .warning, message: "Could not update Launch at Login"), autoClearAfter: 6)
         }
     }
 
     @objc private func resetIgnored() {
         persist { $0.ignoredNames = AppSettings.defaultIgnored }
+        showFeedback(ActionFeedback(kind: .success, message: "Reset ignored processes"), autoClearAfter: 6)
         monitor.scanNow()
     }
 
     @objc private func resetDefaults() {
         persist { $0 = .default }
+        showFeedback(ActionFeedback(kind: .success, message: "Restored default settings"), autoClearAfter: 6)
         monitor.scanNow()
     }
 

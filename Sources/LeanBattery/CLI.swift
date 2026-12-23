@@ -37,7 +37,7 @@ enum CLI {
     }
 
     private static func appVersion() -> String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.3.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.3.1"
     }
 
     private static func printHelp() {
@@ -201,19 +201,22 @@ enum CLI {
 
         for sp in report.staleProcesses {
             print("\(prefix)terminate PID \(sp.sample.pid) — \(sp.reason.label) (\(Formatting.age(seconds: sp.ageSeconds)))")
-            if !dryRun {
-                if ProcessActions.terminateSafely(sample: sp.sample) {
-                    actions += 1
-                }
-            } else {
-                actions += 1
+        }
+
+        if dryRun {
+            actions += report.staleProcesses.count
+        } else if !report.staleProcesses.isEmpty {
+            let result = ProcessActions.terminateStaleSync(report.staleProcesses)
+            actions += result.terminated
+            if result.failed > 0 {
+                print("Warning: \(result.failed) stale process(es) could not be stopped.")
             }
         }
 
         if actions == 0 {
             print("Nothing stale to clean.")
         } else {
-            print(dryRun ? "[dry-run] \(actions) item(s) matched." : "Done — signaled \(actions) item(s).")
+            print(dryRun ? "[dry-run] \(actions) item(s) matched." : "Done — stopped \(actions) item(s).")
         }
         return 0
     }

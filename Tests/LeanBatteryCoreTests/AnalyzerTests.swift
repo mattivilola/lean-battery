@@ -245,4 +245,44 @@ final class AnalyzerTests: XCTestCase {
         XCTAssertEqual(Formatting.age(seconds: 90000), "1d 1h")
         XCTAssertEqual(Formatting.watts(-18.67), "18.7 W")
     }
+
+    func testProcessSamplerAliveAndUIDHelpers() {
+        let myPID = getpid()
+        let start = ProcessSampler.startTime(for: myPID)
+        XCTAssertNotNil(start)
+        if let start {
+            XCTAssertTrue(ProcessSampler.isAlive(pid: myPID, startTime: start))
+            XCTAssertFalse(ProcessSampler.isAlive(pid: myPID, startTime: start - 10))
+        }
+        XCTAssertEqual(ProcessSampler.processUID(for: myPID), getuid())
+        XCTAssertFalse(ProcessSampler.isAlive(pid: 999_999, startTime: 1))
+        XCTAssertNil(ProcessSampler.processUID(for: 999_999))
+    }
+
+    func testProcessSamplerDetectsTerminatedAndZombieChild() throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        proc.arguments = ["30"]
+        try proc.run()
+        let pid = proc.processIdentifier
+        guard let start = ProcessSampler.startTime(for: pid) else {
+            proc.terminate()
+            XCTFail("Expected start time for running child process")
+            return
+        }
+        XCTAssertTrue(ProcessSampler.isAlive(pid: pid, startTime: start))
+
+        // Send SIGTERM without waiting immediately (child becomes zombie briefly until reaped).
+        XCTAssertEqual(kill(pid, SIGTERM), 0)
+        var exited = false
+        for _ in 0..<20 {
+            if !ProcessSampler.isAlive(pid: pid, startTime: start) {
+                exited = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        proc.waitUntilExit()
+        XCTAssertTrue(exited, "isAlive should return false once child exits or becomes zombie")
+    }
 }

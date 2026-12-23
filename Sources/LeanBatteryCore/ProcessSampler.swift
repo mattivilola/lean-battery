@@ -50,6 +50,7 @@ public final class ProcessSampler: @unchecked Sendable {
             let bsdSize = MemoryLayout<proc_bsdinfo>.stride
             let gotBSD = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(bsdSize))
             guard gotBSD == Int32(bsdSize) else { continue }
+            guard bsd.pbi_status != UInt32(SZOMB) else { continue }
 
             if let uid = targetUID, bsd.pbi_uid != uid {
                 continue
@@ -121,8 +122,22 @@ public final class ProcessSampler: @unchecked Sendable {
         var bsd = proc_bsdinfo()
         let bsdSize = MemoryLayout<proc_bsdinfo>.stride
         let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(bsdSize))
-        guard got == Int32(bsdSize) else { return nil }
+        guard got == Int32(bsdSize), bsd.pbi_status != UInt32(SZOMB) else { return nil }
         return Int64(bsd.pbi_start_tvsec)
+    }
+
+    /// Returns `true` if `pid` is still running (non-zombie) with the exact same start timestamp.
+    public static func isAlive(pid: pid_t, startTime: Int64) -> Bool {
+        Self.startTime(for: pid) == startTime
+    }
+
+    /// Returns the owning UID of `pid`, or `nil` if the process no longer exists.
+    public static func processUID(for pid: pid_t) -> uid_t? {
+        var bsd = proc_bsdinfo()
+        let bsdSize = MemoryLayout<proc_bsdinfo>.stride
+        let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(bsdSize))
+        guard got == Int32(bsdSize) else { return nil }
+        return bsd.pbi_uid
     }
 
     private static let argInspectNames: Set<String> = [

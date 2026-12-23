@@ -9,6 +9,8 @@ enum Theme {
     static let cardBg = NSColor(srgbRed: 0.110, green: 0.098, blue: 0.086, alpha: 1.0)        // #1C1916
     static let cardHover = NSColor(srgbRed: 0.145, green: 0.129, blue: 0.112, alpha: 1.0)     // #25211C
     static let pillBg = NSColor(srgbRed: 0.165, green: 0.145, blue: 0.125, alpha: 1.0)        // #2A2520
+    static let pillHover = NSColor(srgbRed: 0.215, green: 0.190, blue: 0.160, alpha: 1.0)     // #373029
+    static let pillPressed = NSColor(srgbRed: 0.125, green: 0.110, blue: 0.095, alpha: 1.0)   // #201C18
     static let hairline = NSColor(srgbRed: 1.0, green: 0.80, blue: 0.48, alpha: 0.11)
     static let hairlineStrong = NSColor(srgbRed: 1.0, green: 0.80, blue: 0.48, alpha: 0.22)
 
@@ -19,7 +21,8 @@ enum Theme {
     static let amber = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 1.0)         // #F6BE49
     static let amberBright = NSColor(srgbRed: 1.0, green: 0.855, blue: 0.48, alpha: 1.0)      // #FFDA7A
     static let amberFill = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 0.14)
-    static let amberFillHover = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 0.22)
+    static let amberFillHover = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 0.24)
+    static let amberFillPressed = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 0.32)
     static let amberBorder = NSColor(srgbRed: 0.965, green: 0.745, blue: 0.285, alpha: 0.36)
 
     static let emerald = NSColor(srgbRed: 0.30, green: 0.86, blue: 0.52, alpha: 1.0)          // #4CDB85
@@ -47,6 +50,19 @@ enum Theme {
     }
 }
 
+// MARK: - Action Feedback
+
+enum ActionFeedbackKind: Equatable {
+    case working
+    case success
+    case warning
+}
+
+struct ActionFeedback: Equatable {
+    let kind: ActionFeedbackKind
+    let message: String
+}
+
 // MARK: - Actions Delegate
 
 @MainActor
@@ -65,6 +81,7 @@ protocol PopoverActionDelegate: AnyObject {
     func popoverDidRequestShowProcessMenu(sample: ProcessSample, from view: NSView)
     func popoverDidRequestShowWatchlistMenu(match: WatchlistMatch, from view: NSView)
     func popoverDidRequestShowAssertionMenu(assertion: SleepAssertion, from view: NSView)
+    func popoverDidDismissFeedback()
 }
 
 // MARK: - Static Retro-Modern Segmented Battery Bar (zero animation, zero timers)
@@ -127,51 +144,71 @@ final class SegmentedBatteryView: NSView {
     }
 }
 
-// MARK: - Lightweight Pill Button (hover only while popover is open)
+// MARK: - Tactile Pill Button (hover + press + busy state, zero idle timers)
 
 final class PillButton: NSView {
+    private let stack = NSStackView()
     private let label = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
     private var normalBg: NSColor
     private var hoverBg: NSColor
+    private var pressedBg: NSColor
     private var borderColor: NSColor
-    private let onClick: (NSView) -> Void
+    private let fontSize: CGFloat
+    private let weight: NSFont.Weight
+    private let onClick: (PillButton) -> Void
+
     private var isHovered = false
+    private var isPressed = false
     private var trackingArea: NSTrackingArea?
+    private var accessibilityTitle: String
+
+    var isEnabled: Bool = true {
+        didSet {
+            if !isEnabled {
+                isPressed = false
+                isHovered = false
+            }
+            applyVisualState()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
 
     init(
         title: String,
         symbol: String? = nil,
+        accessibilityLabel: String? = nil,
         textColor: NSColor = Theme.textPrimary,
         fontSize: CGFloat = 11,
         weight: NSFont.Weight = .medium,
         background: NSColor = Theme.pillBg,
-        hoverBackground: NSColor = Theme.cardHover,
+        hoverBackground: NSColor = Theme.pillHover,
+        pressedBackground: NSColor? = nil,
         borderColor: NSColor = Theme.hairline,
         cornerRadius: CGFloat = 6,
         horizontalPadding: CGFloat = 8,
         verticalPadding: CGFloat = 3.5,
-        onClick: @escaping (NSView) -> Void
+        onClick: @escaping (PillButton) -> Void
     ) {
         self.normalBg = background
         self.hoverBg = hoverBackground
+        self.pressedBg = pressedBackground ?? (background == .clear ? Theme.pillBg : Theme.pillPressed)
         self.borderColor = borderColor
+        self.fontSize = fontSize
+        self.weight = weight
         self.onClick = onClick
+        self.accessibilityTitle = accessibilityLabel ?? (title.isEmpty ? (symbol ?? "Button") : title)
         super.init(frame: .zero)
 
         wantsLayer = true
-        layer?.backgroundColor = normalBg.cgColor
         layer?.cornerRadius = cornerRadius
-        layer?.borderWidth = borderColor.alphaComponent > 0 ? 1 : 0
-        layer?.borderColor = borderColor.cgColor
 
-        let stack = NSStackView()
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityTitle) {
             iconView.image = img
             iconView.contentTintColor = textColor
             iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: fontSize, weight: weight)
@@ -193,36 +230,145 @@ final class PillButton: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor, constant: verticalPadding),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -verticalPadding),
         ])
+
+        applyVisualState()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Immediately transitions the button to a disabled working state on click.
+    func setBusy(title: String, symbol: String? = nil) {
+        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            iconView.image = img
+            iconView.contentTintColor = Theme.amberBright
+            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: fontSize, weight: weight)
+            if iconView.superview == nil {
+                stack.insertArrangedSubview(iconView, at: 0)
+            }
+        }
+        if !title.isEmpty {
+            label.stringValue = title
+            label.font = NSFont.systemFont(ofSize: fontSize, weight: weight)
+            label.textColor = Theme.amberBright
+            if label.superview == nil {
+                stack.addArrangedSubview(label)
+            }
+        }
+        normalBg = Theme.amberFill
+        hoverBg = Theme.amberFill
+        pressedBg = Theme.amberFill
+        borderColor = Theme.amberBorder
+        accessibilityTitle = title
+        isEnabled = false
+        needsLayout = true
+    }
+
+    // Route all clicks within button bounds directly to PillButton so child NSTextField/NSImageView
+    // controls never intercept or swallow mouseDown/mouseUp events.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func resetCursorRects() {
+        if isEnabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let ta = trackingArea { removeTrackingArea(ta) }
-        let ta = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
         addTrackingArea(ta)
         trackingArea = ta
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHovered = true
-        layer?.backgroundColor = hoverBg.cgColor
-        NSCursor.pointingHand.set()
+        applyVisualState()
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        layer?.backgroundColor = normalBg.cgColor
-        NSCursor.arrow.set()
+        applyVisualState()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        applyVisualState()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(loc)
+        if isPressed != inside {
+            isPressed = inside
+            applyVisualState()
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
         let loc = convert(event.locationInWindow, from: nil)
-        if bounds.contains(loc) {
+        let inside = bounds.contains(loc)
+        let shouldFire = isPressed && inside
+        isPressed = false
+        isHovered = inside
+        applyVisualState()
+        if shouldFire {
             onClick(self)
         }
+    }
+
+    private func applyVisualState() {
+        let bg: NSColor
+        let border: NSColor
+        if !isEnabled {
+            bg = normalBg
+            border = borderColor
+            alphaValue = 0.85
+        } else if isPressed {
+            bg = pressedBg
+            border = borderColor.alphaComponent > 0 ? Theme.amberBorder : Theme.hairlineStrong
+            alphaValue = 0.92
+        } else if isHovered {
+            bg = hoverBg
+            border = borderColor.alphaComponent > 0 ? Theme.hairlineStrong : .clear
+            alphaValue = 1.0
+        } else {
+            bg = normalBg
+            border = borderColor
+            alphaValue = 1.0
+        }
+        layer?.backgroundColor = bg.cgColor
+        layer?.borderWidth = border.alphaComponent > 0 ? 1 : 0
+        layer?.borderColor = border.cgColor
+    }
+
+    // MARK: Accessibility
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { accessibilityTitle }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        onClick(self)
+        return true
     }
 }
 
@@ -274,24 +420,25 @@ final class PopoverViewController: NSViewController {
     private var report: AnalysisReport
     private var settings: AppSettings
     private var updatesAvailable: Bool
-    private var savedNote: String?
+    private var feedback: ActionFeedback?
 
     private let rootStack = NSStackView()
-    private let scrollView = NSScrollView()
-    private let contentStack = NSStackView()
-    private var scrollHeightConstraint: NSLayoutConstraint?
+    private weak var activeScrollView: NSScrollView?
+    private weak var feedbackSlot: NSStackView?
+    private var lastScrollContentHeight: CGFloat = 0
+    private var hasRenderedOnce = false
 
     init(
         report: AnalysisReport,
         settings: AppSettings,
         updatesAvailable: Bool,
-        savedNote: String?,
+        feedback: ActionFeedback?,
         delegate: PopoverActionDelegate
     ) {
         self.report = report
         self.settings = settings
         self.updatesAvailable = updatesAvailable
-        self.savedNote = savedNote
+        self.feedback = feedback
         self.delegate = delegate
         super.init(nibName: nil, bundle: nil)
     }
@@ -323,16 +470,30 @@ final class PopoverViewController: NSViewController {
         render()
     }
 
-    func update(report: AnalysisReport, settings: AppSettings, savedNote: String?) {
+    func update(report: AnalysisReport, settings: AppSettings, feedback: ActionFeedback?) {
         self.report = report
         self.settings = settings
-        self.savedNote = savedNote
+        self.feedback = feedback
         if isViewLoaded {
             render()
         }
     }
 
+    /// Updates just the pinned action feedback bar without tearing down the scroll view or
+    /// interrupting in-place button states (such as "Cleaning…" / "Quitting…").
+    func updateFeedbackOnly(_ feedback: ActionFeedback?) {
+        self.feedback = feedback
+        guard isViewLoaded, let slot = feedbackSlot else { return }
+        populateFeedbackSlot(slot)
+        slot.invalidateIntrinsicContentSize()
+        view.layoutSubtreeIfNeeded()
+        let feedbackHeight = feedback == nil ? 0 : slot.fittingSize.height
+        preferredContentSize = NSSize(width: Self.width, height: lastScrollContentHeight + feedbackHeight + 1 + 42)
+    }
+
     private func render() {
+        let savedScrollY = activeScrollView?.contentView.bounds.origin.y ?? 0
+
         for v in rootStack.arrangedSubviews {
             rootStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -448,11 +609,13 @@ final class PopoverViewController: NSViewController {
                 fontSize: 10.5,
                 background: Theme.amberFill,
                 hoverBackground: Theme.amberFillHover,
+                pressedBackground: Theme.amberFillPressed,
                 borderColor: Theme.amberBorder,
                 horizontalPadding: 7,
-                verticalPadding: 2
-            ) { [weak self] _ in
+                verticalPadding: 2.5
+            ) { [weak self] btn in
                 guard let self else { return }
+                btn.setBusy(title: "Cleaning…", symbol: "hourglass")
                 self.delegate?.popoverDidRequestCleanStale(self.report.staleProcesses)
             }
             headerRow.addArrangedSubview(cleanBtn)
@@ -501,6 +664,7 @@ final class PopoverViewController: NSViewController {
         body.layoutSubtreeIfNeeded()
         let contentHeight = body.fittingSize.height
         let clampedHeight = min(contentHeight, Self.maxScrollHeight + 140)
+        lastScrollContentHeight = clampedHeight
 
         let sv = NSScrollView()
         sv.drawsBackground = false
@@ -510,6 +674,17 @@ final class PopoverViewController: NSViewController {
         sv.documentView = body
         sv.translatesAutoresizingMaskIntoConstraints = false
         rootStack.addArrangedSubview(sv)
+        activeScrollView = sv
+
+        // Pinned action feedback slot (always visible right above the footer)
+        let slot = NSStackView()
+        slot.orientation = .vertical
+        slot.alignment = .leading
+        slot.spacing = 0
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.addArrangedSubview(slot)
+        feedbackSlot = slot
+        populateFeedbackSlot(slot)
 
         let footerDivider = makeDivider()
         rootStack.addArrangedSubview(footerDivider)
@@ -520,17 +695,122 @@ final class PopoverViewController: NSViewController {
         NSLayoutConstraint.activate([
             sv.widthAnchor.constraint(equalToConstant: Self.width),
             sv.heightAnchor.constraint(equalToConstant: clampedHeight),
+            slot.widthAnchor.constraint(equalToConstant: Self.width),
             footerDivider.widthAnchor.constraint(equalToConstant: Self.width),
             footer.widthAnchor.constraint(equalToConstant: Self.width),
         ])
 
-        // Scroll to top
+        // Preserve scroll offset across live updates; start at top on initial open.
         if let doc = sv.documentView {
-            doc.scroll(NSPoint(x: 0, y: 0))
+            let maxY = max(0, contentHeight - clampedHeight)
+            let targetY = hasRenderedOnce ? min(savedScrollY, maxY) : 0
+            doc.scroll(NSPoint(x: 0, y: targetY))
+        }
+        hasRenderedOnce = true
+
+        slot.layoutSubtreeIfNeeded()
+        let feedbackHeight = feedback == nil ? 0 : slot.fittingSize.height
+        let totalHeight = clampedHeight + feedbackHeight + 1 + 42
+        preferredContentSize = NSSize(width: Self.width, height: totalHeight)
+    }
+
+    private func populateFeedbackSlot(_ slot: NSStackView) {
+        for v in slot.arrangedSubviews {
+            slot.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard let fb = feedback else { return }
+
+        let topLine = NSView()
+        topLine.wantsLayer = true
+        topLine.translatesAutoresizingMaskIntoConstraints = false
+        topLine.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        let tint: NSColor
+        let bg: NSColor
+        let border: NSColor
+        let symbol: String
+        switch fb.kind {
+        case .working:
+            tint = Theme.amberBright
+            bg = Theme.amberFill
+            border = Theme.amberBorder
+            symbol = "arrow.triangle.2.circlepath"
+        case .success:
+            tint = Theme.emerald
+            bg = Theme.emeraldFill
+            border = Theme.emeraldBorder
+            symbol = "checkmark.circle.fill"
+        case .warning:
+            tint = Theme.coral
+            bg = Theme.coralFill
+            border = Theme.coralBorder
+            symbol = "exclamationmark.triangle.fill"
         }
 
-        let totalHeight = clampedHeight + 1 + 42
-        preferredContentSize = NSSize(width: Self.width, height: totalHeight)
+        topLine.layer?.backgroundColor = border.cgColor
+        slot.addArrangedSubview(topLine)
+        pinFullWidth(topLine, in: slot)
+
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = bg.cgColor
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let h = NSStackView()
+        h.orientation = .horizontal
+        h.alignment = .centerY
+        h.spacing = 7
+        h.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 8)
+        h.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(h)
+        NSLayoutConstraint.activate([
+            h.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            h.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            h.topAnchor.constraint(equalTo: container.topAnchor),
+            h.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let iv = NSImageView(image: img)
+            iv.contentTintColor = tint
+            iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            iv.setContentHuggingPriority(.required, for: .horizontal)
+            h.addArrangedSubview(iv)
+        }
+
+        let lbl = NSTextField(wrappingLabelWithString: fb.message)
+        lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = tint
+        lbl.maximumNumberOfLines = 2
+        lbl.preferredMaxLayoutWidth = Self.width - (fb.kind == .working ? 46 : 70)
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        h.addArrangedSubview(lbl)
+
+        h.addArrangedSubview(makeSpacer())
+
+        if fb.kind != .working {
+            let closeBtn = PillButton(
+                title: "",
+                symbol: "xmark",
+                accessibilityLabel: "Dismiss",
+                textColor: tint,
+                fontSize: 9.5,
+                weight: .semibold,
+                background: .clear,
+                hoverBackground: Theme.cardHover,
+                borderColor: .clear,
+                cornerRadius: 4,
+                horizontalPadding: 5,
+                verticalPadding: 4
+            ) { [weak self] _ in
+                self?.delegate?.popoverDidDismissFeedback()
+            }
+            h.addArrangedSubview(closeBtn)
+        }
+
+        slot.addArrangedSubview(container)
+        pinFullWidth(container, in: slot)
     }
 
     // MARK: - Section Builders
@@ -638,6 +918,7 @@ final class PopoverViewController: NSViewController {
                 fontSize: 10.5,
                 background: Theme.amberFill,
                 hoverBackground: Theme.amberFillHover,
+                pressedBackground: Theme.amberFillPressed,
                 borderColor: Theme.amberBorder,
                 cornerRadius: 10,
                 horizontalPadding: 7,
@@ -660,17 +941,6 @@ final class PopoverViewController: NSViewController {
         }
 
         v.addArrangedSubview(pills)
-
-        // Saved note inline banner
-        if let note = savedNote {
-            let noteLabel = NSTextField(labelWithString: "✓ \(note)")
-            noteLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-            noteLabel.textColor = Theme.emerald
-            noteLabel.lineBreakMode = .byTruncatingTail
-            v.addArrangedSubview(noteLabel)
-            pinFullWidth(noteLabel, in: v, inset: 28)
-        }
-
         return card
     }
 
@@ -687,19 +957,21 @@ final class PopoverViewController: NSViewController {
             weight: .semibold,
             background: Theme.amberFill,
             hoverBackground: Theme.amberFillHover,
+            pressedBackground: Theme.amberFillPressed,
             borderColor: Theme.amberBorder,
             cornerRadius: 9,
             horizontalPadding: 12,
             verticalPadding: 8
-        ) { [weak self] _ in
+        ) { [weak self] btn in
             guard let self else { return }
+            btn.setBusy(title: "Saving battery…", symbol: "hourglass")
             self.delegate?.popoverDidRequestSaveBattery(self.report)
         }
         cta.translatesAutoresizingMaskIntoConstraints = false
         return cta
     }
 
-    private func buildBanner(symbol: String, tint: NSColor, text: String, buttonTitle: String, onClick: @escaping (NSView) -> Void) -> NSView {
+    private func buildBanner(symbol: String, tint: NSColor, text: String, buttonTitle: String, onClick: @escaping (PillButton) -> Void) -> NSView {
         let card = NSView()
         card.wantsLayer = true
         card.layer?.backgroundColor = Theme.cardBg.cgColor
@@ -779,11 +1051,13 @@ final class PopoverViewController: NSViewController {
                 background: Theme.cardBg,
                 hoverBackground: Theme.cardHover,
                 borderColor: Theme.coralBorder
-            ) { [weak self] _ in
+            ) { [weak self] btn in
+                btn.setBusy(title: "Quitting…")
                 self?.delegate?.popoverDidRequestQuitApp(name: rt.appName, pid: rt.representativePID)
             })
         }
-        btns.addArrangedSubview(PillButton(title: "Snooze", fontSize: 10.5, background: .clear, hoverBackground: Theme.cardHover, borderColor: .clear) { [weak self] _ in
+        btns.addArrangedSubview(PillButton(title: "Snooze", fontSize: 10.5, background: .clear, hoverBackground: Theme.cardHover, borderColor: .clear) { [weak self] btn in
+            btn.setBusy(title: "Snoozed")
             self?.delegate?.popoverDidRequestSnooze(name: "duplicate-runtimes")
         })
         v.addArrangedSubview(btns)
@@ -812,20 +1086,31 @@ final class PopoverViewController: NSViewController {
         let name = NSTextField(labelWithString: a.processName)
         name.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         name.textColor = Theme.textPrimary
+        name.lineBreakMode = .byTruncatingTail
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textCol.addArrangedSubview(name)
 
         let reason = NSTextField(labelWithString: a.reason)
         reason.font = NSFont.systemFont(ofSize: 10)
         reason.textColor = Theme.textSecondary
         reason.lineBreakMode = .byTruncatingTail
+        reason.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textCol.addArrangedSubview(reason)
 
         h.addArrangedSubview(textCol)
         h.addArrangedSubview(makeSpacer())
 
-        h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] _ in
-            self?.delegate?.popoverDidRequestQuitApp(name: a.processName, pid: a.pid)
-        })
+        if ProcessActions.isSystemProtected(pid: a.pid) {
+            h.addArrangedSubview(PillButton(title: "Snooze", fontSize: 10.5) { [weak self] btn in
+                btn.setBusy(title: "Snoozed")
+                self?.delegate?.popoverDidRequestSnooze(name: a.processName)
+            })
+        } else {
+            h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] btn in
+                btn.setBusy(title: "Quitting…")
+                self?.delegate?.popoverDidRequestQuitApp(name: a.processName, pid: a.pid)
+            })
+        }
         h.addArrangedSubview(makeOverflowButton { [weak self] v in
             self?.delegate?.popoverDidRequestShowAssertionMenu(assertion: a, from: v)
         })
@@ -858,7 +1143,8 @@ final class PopoverViewController: NSViewController {
         h.addArrangedSubview(col)
         h.addArrangedSubview(makeSpacer())
 
-        h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] _ in
+        h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] btn in
+            btn.setBusy(title: "Quitting…")
             self?.delegate?.popoverDidRequestQuitApp(name: m.appName, pid: m.representativePID)
         })
         h.addArrangedSubview(makeOverflowButton { [weak self] v in
@@ -907,7 +1193,8 @@ final class PopoverViewController: NSViewController {
             cpu.widthAnchor.constraint(equalToConstant: 42).isActive = true
             h.addArrangedSubview(cpu)
         } else if let appName = s.appName {
-            h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] _ in
+            h.addArrangedSubview(PillButton(title: "Quit", fontSize: 10.5) { [weak self] btn in
+                btn.setBusy(title: "Quitting…")
                 self?.delegate?.popoverDidRequestQuitApp(name: appName, pid: s.pid)
             })
         }
@@ -933,6 +1220,7 @@ final class PopoverViewController: NSViewController {
         t.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         t.textColor = Theme.textPrimary
         t.lineBreakMode = .byTruncatingTail
+        t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         col.addArrangedSubview(t)
 
         let sub = NSTextField(labelWithString: subtitle)
@@ -943,7 +1231,8 @@ final class PopoverViewController: NSViewController {
         h.addArrangedSubview(col)
         h.addArrangedSubview(makeSpacer())
 
-        h.addArrangedSubview(PillButton(title: "Clean", fontSize: 10.5) { [weak self] _ in
+        h.addArrangedSubview(PillButton(title: "Clean", fontSize: 10.5) { [weak self] btn in
+            btn.setBusy(title: "Cleaning…", symbol: "hourglass")
             self?.delegate?.popoverDidRequestCleanStale(items)
         })
         return h
@@ -1007,20 +1296,21 @@ final class PopoverViewController: NSViewController {
             h.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
         ])
 
-        h.addArrangedSubview(makeFooterButton("Scan", symbol: "arrow.clockwise") { [weak self] _ in
+        h.addArrangedSubview(makeFooterButton("Scan", symbol: "arrow.clockwise", accessibilityLabel: "Scan now") { [weak self] btn in
+            btn.setBusy(title: "Scanning…", symbol: "arrow.clockwise")
             self?.delegate?.popoverDidRequestScan()
         })
-        h.addArrangedSubview(makeFooterButton("Activity", symbol: "waveform.path.ecg") { [weak self] _ in
+        h.addArrangedSubview(makeFooterButton("Activity", symbol: "waveform.path.ecg", accessibilityLabel: "Open Activity Monitor") { [weak self] _ in
             self?.delegate?.popoverDidRequestOpenActivityMonitor()
         })
-        h.addArrangedSubview(makeFooterButton("Updates", symbol: "arrow.down.circle") { [weak self] _ in
+        h.addArrangedSubview(makeFooterButton("Updates", symbol: "arrow.down.circle", accessibilityLabel: "Check for Updates") { [weak self] _ in
             self?.delegate?.popoverDidRequestCheckForUpdates()
         })
         h.addArrangedSubview(makeSpacer())
-        h.addArrangedSubview(makeFooterButton("", symbol: "gearshape") { [weak self] v in
+        h.addArrangedSubview(makeFooterButton("", symbol: "gearshape", accessibilityLabel: "Settings") { [weak self] v in
             self?.delegate?.popoverDidRequestShowSettingsMenu(from: v)
         })
-        h.addArrangedSubview(makeFooterButton("", symbol: "power") { [weak self] _ in
+        h.addArrangedSubview(makeFooterButton("", symbol: "power", accessibilityLabel: "Quit LeanBattery") { [weak self] _ in
             self?.delegate?.popoverDidRequestQuitSelf()
         })
         return bar
@@ -1028,10 +1318,11 @@ final class PopoverViewController: NSViewController {
 
     // MARK: - Primitives
 
-    private func makeFooterButton(_ title: String, symbol: String, onClick: @escaping (NSView) -> Void) -> PillButton {
+    private func makeFooterButton(_ title: String, symbol: String, accessibilityLabel: String, onClick: @escaping (PillButton) -> Void) -> PillButton {
         PillButton(
             title: title,
             symbol: symbol,
+            accessibilityLabel: accessibilityLabel,
             textColor: Theme.textSecondary,
             fontSize: 11,
             weight: .medium,
@@ -1045,10 +1336,11 @@ final class PopoverViewController: NSViewController {
         )
     }
 
-    private func makeOverflowButton(onClick: @escaping (NSView) -> Void) -> PillButton {
+    private func makeOverflowButton(onClick: @escaping (PillButton) -> Void) -> PillButton {
         PillButton(
             title: "",
             symbol: "ellipsis",
+            accessibilityLabel: "More options",
             textColor: Theme.textSecondary,
             fontSize: 11,
             background: .clear,
